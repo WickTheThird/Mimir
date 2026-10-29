@@ -1063,6 +1063,69 @@ def _undefined(root: Path, names: list[str]) -> list[str]:
     return [n for n in names if not any(_defines(text, n) for _, _, text in _grep_word(root, n))]
 
 
+def with_extra_test(command: str, path: Path) -> str:
+    """The command with one more test file, still collecting the project's own tests."""
+    words = command.split()
+    after = words[words.index(next(w for w in words if "pytest" in w)) + 1 :]
+    positional = [w for w in after if not w.startswith("-") and w not in ("no:cacheprovider",)]
+    return f"{command}{'' if positional else ' .'} {path}"
+
+
+PROBE_SCHEMA = {
+    "type": "object",
+    "properties": {"test": {"type": "string"}},
+    "required": ["test"],
+    "additionalProperties": False,
+}
+
+PROBE_SYSTEM = """You write one pytest test that passes only when the task is done.
+
+Name it test_task. Import what it needs from the project with absolute
+imports. Do not use fixtures. Build any objects it needs inline. Assert the
+behaviour the task asks for, using the values the task gives. Reply with
+JSON: {"test": "<the complete test module>"}."""
+
+
+async def probe_test(
+    router: Any, root: Path, instruction: str, located: Located, python: str
+) -> bool | None:
+    """Whether a test written for the task passes on the untouched code, None if unknown."""
+    prompt = f"Task:\n{instruction}\n\nCode:\n" + "\n".join(
+        _show(root, p) for p in located.editable
+    )
+    try:
+        replies = await _ask(router, PROBE_SYSTEM, prompt, PROBE_SCHEMA, "test", 0.0)
+    except (ModelError, ValueError):
+        return None
+    source = replies[0] if replies else ""
+    source = source if isinstance(source, str) else ""
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:
+        return None
+    tests = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name.startswith("test")]
+    defined = {name for p in located.editable for name, _, _ in symbols_of(root, p)}
+    used = {
+        getattr(n, "id", None) or getattr(n, "attr", None)
+        for n in ast.walk(tree)
+        if isinstance(n, ast.Name | ast.Attribute)
+    } | {a.name for n in ast.walk(tree) if isinstance(n, ast.ImportFrom) for a in n.names}
+    if not tests or not used & defined:
+        return None
+    folder = home_for(root) / "probe"
+    folder.mkdir(parents=True, exist_ok=True)
+    target = folder / "test_probe.py"
+    target.write_text(source, encoding="utf-8")
+    run = await asyncio.to_thread(
+        run_suite, root, f"python -m pytest -q -p no:cacheprovider {target}", python
+    )
+    if run.passed:
+        return True
+    if run.failing and ("AssertionError" in run.output or "DID NOT RAISE" in run.output):
+        return False
+    return None
+
+
 async def _already_done(decider: Any, instruction: str, root: Path, located: Located) -> bool:
     if decider is None or not getattr(decider, "available", False) or located.new_names:
         return False
@@ -1104,7 +1167,7 @@ def symbol_schema(targets: list[str]) -> dict[str, Any]:
 
 async def _ask(
     router: Any, system: str, prompt: str, schema: dict[str, Any], key: str, temperature: float
-) -> list[dict[str, Any]]:
+) -> list[Any]:
     response = await router.chat(
         [LLMMessage.system(system), LLMMessage.user(prompt)],
         options=GenerationOptions(
@@ -1115,7 +1178,10 @@ async def _ask(
         purpose="coding:edit",
     )
     payload = json.loads(response.content or "{}")
-    return [e for e in payload.get(key, []) if isinstance(e, dict)]
+    value = payload.get(key, [])
+    if isinstance(value, str):
+        return [value]
+    return [e for e in value if isinstance(e, dict)]
 
 
 def _finish(report: Report, root: Path, run: TestRun, outcome: str, reason: str) -> Report:
@@ -1144,7 +1210,7 @@ async def run_procedure(
     report.test_command = command
     example = example_test(root, instruction) if "pytest" in command else None
     if example is not None:
-        command = f"{command} {example}"
+        command = with_extra_test(command, example)
 
     started = time.time()
     baseline = (
@@ -1214,8 +1280,13 @@ async def run_procedure(
 
     if not baseline.failing and report.method == "edit":
         started = time.time()
-        done = await _already_done(decider, instruction, root, located)
-        report.stage("already_done", started, verdict=done)
+        probe = (
+            await probe_test(router, root, instruction, located, python)
+            if "pytest" in command and not located.new_names
+            else None
+        )
+        done = probe is True or await _already_done(decider, instruction, root, located)
+        report.stage("already_done", started, verdict=done, probe=probe)
         if done:
             return _finish(report, root, baseline, "already_done", "the code already does this")
 
@@ -1287,7 +1358,9 @@ async def run_procedure(
             missing = _undefined(root, located.new_names)
             left = untouched(root, named)
             score = (
-                len(trial.failing) + len(missing) + len(left) + (50 if trial.passed is None else 0)
+                10 * (len(trial.failing) + len(missing))
+                + len(left)
+                + (500 if trial.passed is None else 0)
             )
             report.stage(
                 "check",

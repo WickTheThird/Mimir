@@ -14,25 +14,22 @@ The commands Warp then runs execute locally, so they use your VPN, internal DNS,
 kubeconfig, SDM authentication, shell environment, and repository checkouts
 (ADR 16.3). The endpoint only supplies text.
 
-## What it is not
+## Two modes
 
-The facade is a model gateway, not a nested agent. ADR 16.4 gives the reasons and
-they are all real: Warp already owns the outer loop, a nested graph duplicates
-planning, tool schemas conflict, approvals become ambiguous, latency and context
-use grow, and the same command can be proposed or executed twice.
+With `api.facade_agent_mode: false` the facade is a model gateway: Warp keeps
+its own agent loop and MIMIR only supplies text, with its terminal
+conventions added to the system prompt.
 
-So the facade adds MIMIR's terminal conventions to the system prompt and,
-optionally, read-only memory retrieval. It stops there.
+With `api.facade_agent_mode: true` MIMIR is the agent. Each message is
+classified by kind (locate, trace, explain, gap, scope, change, live, draft,
+revise, chat), the evidence for that kind is computed, and the answer is
+built from it. Progress goes to `reasoning_content`, the answer to `content`.
 
-## What the facade adds
-
-The appended system prompt asks the model to build commands as argument vectors,
-state the cluster context and namespace a command targets, never assume a default
-namespace, say plainly when a command changes state and what the rollback is, and
-admit uncertainty about a flag rather than inventing it.
-
-Memory retrieval is off by default. Send `"mimir_memory": true` in the request
-body to try it on a single call.
+A **change** request ("fix the failing VAT test", "rename X to Y", "get()
+should raise LookupError") runs the coding procedure in a fresh worktree
+(see [procedure.md](procedure.md)). The answer is the outcome, the test
+counts before and after, the diff, and the command that applies it to your
+checkout. MIMIR never writes to the checkout itself.
 
 ## Security
 
@@ -44,13 +41,12 @@ MIMIR, with an optional Cloudflare rule in front.
 If you want a second factor ahead of the key, put Cloudflare Access on the
 hostname.
 
-## Going further
+## MCP
 
-The ADR's preferred extension is exposing specialist workflows as explicit MCP
-tools that Warp invokes deliberately, with privileged tools staying local. That
-keeps one agent loop in charge while making real MIMIR capability reachable. It
-is not built yet, and nesting the graph behind the model endpoint is the thing to
-avoid in the meantime.
+`mimir mcp` exposes the same capability as explicit tools for an agent that
+keeps its own loop: `construct_command`, `search_code`, `investigate` and
+`code_task`. `code_task` runs the coding procedure first and falls back to
+the coding loop only when the procedure is blocked.
 
 ## Caveats
 

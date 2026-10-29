@@ -18,6 +18,7 @@ from mimir.agent.procedure import (
     keep_unchanged_definitions,
     locate,
     named_definitions,
+    probe_test,
     remove_definition,
     rename_everywhere,
     run_procedure,
@@ -25,6 +26,7 @@ from mimir.agent.procedure import (
     set_state,
     symbol_targets,
     untouched,
+    with_extra_test,
     working_state,
 )
 from mimir.eval.tasks import build_project, grade, load_tasks
@@ -45,7 +47,7 @@ class ScriptedRouter:
     async def chat(self, messages, options=None, **kwargs):
         key = options.response_format["json_schema"]["name"]
         self.prompts.append((key, messages[-1].content))
-        queue = self.queues[key]
+        queue = self.queues.setdefault(key, [])
         return ChatResponse(content=json.dumps(queue.pop(0) if queue else {key: []}))
 
 
@@ -362,3 +364,57 @@ def test_a_named_function_left_as_it_was_is_reported(tmp_path):
     target = root / "invoicing/render.py"
     target.write_text(target.read_text().replace('f"Invoice {', 'f"INVOICE {'))
     assert "render_text" not in untouched(root, named)
+
+
+def test_an_extra_test_file_still_collects_the_project_tests():
+    extra = Path("/tmp/x/test_examples.py")
+    assert with_extra_test("python -m pytest -q -p no:cacheprovider", extra) == (
+        "python -m pytest -q -p no:cacheprovider . /tmp/x/test_examples.py"
+    )
+    assert (
+        with_extra_test("pytest -q tests/unit", extra)
+        == "pytest -q tests/unit /tmp/x/test_examples.py"
+    )
+
+
+class ProbeRouter:
+    def __init__(self, test):
+        self.test = test
+
+    async def chat(self, messages, options=None, **kwargs):
+        return ChatResponse(content=json.dumps({"test": self.test}))
+
+
+async def test_a_probe_that_passes_on_untouched_code_means_already_done(tmp_path):
+    root = project("fix-store-missing-already", tmp_path)
+    located = locate(
+        root,
+        TASKS["fix-store-missing-already"].instruction,
+        run_suite(root, "python -m pytest -q", PYTHON),
+    )
+    probe = (
+        "import pytest\nfrom invoicing.store import InvoiceStore\n\n\ndef test_task():\n"
+        "    with pytest.raises(LookupError):\n        InvoiceStore().get('x')\n"
+    )
+    assert await probe_test(ProbeRouter(probe), root, "t", located, PYTHON) is True
+
+
+async def test_a_probe_that_fails_means_a_change_is_needed_and_a_broken_one_means_unknown(tmp_path):
+    root = project("fix-store-missing-traceback", tmp_path)
+    located = locate(
+        root,
+        TASKS["fix-store-missing-traceback"].instruction,
+        run_suite(root, "python -m pytest -q", PYTHON),
+    )
+    probe = (
+        "import pytest\nfrom invoicing.store import InvoiceStore\n\n\ndef test_task():\n"
+        "    with pytest.raises(LookupError):\n        InvoiceStore().get('x')\n"
+    )
+    assert await probe_test(ProbeRouter(probe), root, "t", located, PYTHON) is True
+    wrong = probe.replace("LookupError", "PermissionError")
+    assert await probe_test(ProbeRouter(wrong), root, "t", located, PYTHON) is None
+    asserting = (
+        "from invoicing.store import InvoiceStore\n\n\ndef test_task():\n"
+        "    assert InvoiceStore().numbers() == ['x']\n"
+    )
+    assert await probe_test(ProbeRouter(asserting), root, "t", located, PYTHON) is False

@@ -1,13 +1,18 @@
 """Change requests in conversation: recognised by shape, answered from the procedure's report."""
 
+import json
+import subprocess
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 from mimir.agent.procedure import Report
-from mimir.api.assistant import rule_intent
+from mimir.api.assistant import respond, rule_intent
 from mimir.api.change import Change, change_markdown, is_change_request
-from mimir.eval.tasks import load_tasks
+from mimir.eval.tasks import build_project, load_tasks
+from mimir.llm.base import ChatResponse, LLMMessage
+from mimir.tools.repo import get_repository_directory, reset_repository_directory
 from mimir.worktree import TaskWorktree
 
 
@@ -71,3 +76,41 @@ def test_a_blocked_change_with_no_diff_offers_nothing_to_apply(tmp_path):
     text = change_markdown(Change(report, worktree, ""))
     assert text.startswith("**Blocked.**")
     assert "apply" not in text
+
+
+class OneEdit:
+    def __init__(self, edit):
+        self.edit = edit
+
+    async def chat(self, messages, options=None, **kwargs):
+        key = options.response_format["json_schema"]["name"]
+        reply = {"edits": [self.edit]} if key == "edits" else {key: []}
+        return ChatResponse(content=json.dumps(reply))
+
+
+async def test_a_change_request_from_warp_is_made_in_a_worktree_and_answered(settings, tmp_path):
+    task = {t.id: t for t in load_tasks()}["fix-vat-truncates"]
+    repo = build_project(task, tmp_path / "repos")
+    reset_repository_directory()
+    get_repository_directory(settings).register_session("invoicing", repo, "benchmark project")
+    router = OneEdit(
+        {
+            "path": "invoicing/tax.py",
+            "find": "return int(exact)",
+            "replace": "return int(exact.quantize(Decimal(1), rounding=ROUND_HALF_UP))",
+        }
+    )
+    runner = SimpleNamespace(settings=settings, router=router, registry=None)
+    parts = [p async for p in respond([LLMMessage.user(task.instruction)], runner, settings)]
+    answer = parts[-1].text
+    assert parts[0].text.startswith("Understood as: make a change")
+    assert any(p.text.startswith("Ran the tests: 3 failing") for p in parts)
+    assert "**Done.** tests pass" in answer
+    assert "+    return int(exact.quantize" in answer
+    assert (
+        subprocess.run(
+            ["git", "-C", str(repo), "status", "--porcelain"], capture_output=True, text=True
+        ).stdout
+        == ""
+    )
+    reset_repository_directory()
