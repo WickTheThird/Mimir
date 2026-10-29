@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
-import asyncio
 import re
-import json
-import subprocess
 from typing import Any
 
+from mimir.agent.loop import AgentEventType, CodingAgent
+from mimir.agent.plan import plan_steps, run_plan
+from mimir.agent.procedure import run_procedure
+from mimir.api.change import decider_for
+from mimir.eval.coding import worktree_diff
 from mimir.logging import get_logger
+from mimir.tools.repo import get_repository_directory
+from mimir.worktree import WorktreeError, WorktreeManager
 
 log = get_logger(__name__)
 
@@ -137,11 +141,7 @@ async def code_task_impl(
     test_command: str = "",
     multi_step: bool = False,
 ) -> dict[str, Any]:
-    """The coding loop in a task worktree."""
-    from mimir.agent.loop import AgentEventType, CodingAgent
-    from mimir.tools.repo import get_repository_directory
-    from mimir.worktree import WorktreeError, WorktreeManager
-
+    """The fixed procedure in a task worktree, and the coding loop when it is blocked."""
     runner = _get_runner()
     directory = get_repository_directory(runner.settings)
     resolved = directory.resolve(repo)
@@ -165,20 +165,23 @@ async def code_task_impl(
     )
     text: list[str] = []
     steps: list[dict[str, Any]] = []
+    report = None
+    if not multi_step:
+        report = await run_procedure(runner.router, worktree.root, instruction,
+                                     test_command=test_command, source_root=resolved.root,
+                                     decider=decider_for(runner))
+        text.append(report.markdown())
     if multi_step:
-        from mimir.agent.plan import plan_steps, run_plan
-
         plan = await plan_steps(runner.router, instruction)
         plan = await run_plan(agent, plan, worktree_root=worktree.root)
         steps = [{"title": st.title, "status": st.status, "checkpoint": st.checkpoint}
                  for st in plan.steps]
         text.append(plan.render())
-    else:
-        async for event in agent.run(instruction):
+    elif report.outcome == "blocked":
+        handover = f"{instruction}\n\nA fixed procedure already tried this:\n{report.markdown()}"
+        async for event in agent.run(handover):
             if event.type is AgentEventType.TEXT:
                 text.append(event.text)
-    from mimir.eval.coding import worktree_diff
-
     diff = worktree_diff(worktree.root)
     outcome = agent.outcome
     await _propose_repo_lesson(runner, resolved.name, outcome, test_command)
@@ -188,6 +191,7 @@ async def code_task_impl(
         "diff": diff,
         "summary": "".join(text).strip()[:4000],
         "steps": steps,
+        "procedure": report.as_dict() if report is not None else None,
         "outcome": {
             "stopped": outcome.stopped,
             "steps": outcome.steps,
@@ -249,7 +253,6 @@ async def search_code_impl(query: str, repo: str | None = None, limit: int = 40)
     ctx = runner.tool_context(None)
     out: dict[str, Any] = {"query": query, "symbols": [], "matches": [], "tried": []}
     try:
-        from mimir.tools.repomap import repository_map
 
         for word in [w for w in re.findall(r"[A-Za-z0-9_]+", query) if len(w) > 2][:3]:
             res = await runner.registry.get("repository_map").invoke({"query": word, "repo": repo}, ctx)

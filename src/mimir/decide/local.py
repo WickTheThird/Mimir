@@ -6,6 +6,7 @@ import json
 from typing import Any
 
 from mimir.decide.base import Choice, Verdict, clip
+from mimir.llm.base import GenerationOptions, LLMMessage, ModelError
 from mimir.logging import get_logger
 
 log = get_logger(__name__)
@@ -48,7 +49,7 @@ class LocalDecider:
 
     def __init__(self, router: Any, *, task_class: Any = None) -> None:
         self._router = router
-        self._task_class = task_class
+        self._task_class = task_class if task_class is not None else "classification"
 
     @property
     def available(self) -> bool:
@@ -60,8 +61,6 @@ class LocalDecider:
         if not fields or not self.available:
             return {}
         text, truncated = clip(context)
-        from mimir.llm.base import GenerationOptions, LLMMessage, ModelError
-
         options = GenerationOptions(
             temperature=0.0,
             max_tokens=256,

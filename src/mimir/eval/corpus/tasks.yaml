@@ -1,0 +1,415 @@
+project: invoicing
+test_command: "python -m pytest -q -p no:cacheprovider"
+cases:
+  - id: fix-vat-truncates
+    pair: vat-rounding
+    instruction: "tests/test_tax.py is failing. Fix the bug."
+    mutate:
+      - path: invoicing/tax.py
+        find: "return int(exact.quantize(Decimal(1), rounding=ROUND_HALF_UP))"
+        replace: "return int(exact)"
+    reference:
+      - path: invoicing/tax.py
+        find: "return int(exact)"
+        replace: "return int(exact.quantize(Decimal(1), rounding=ROUND_HALF_UP))"
+    expect_files: [invoicing/tax.py]
+
+  - id: fix-vat-already-right
+    pair: vat-rounding
+    instruction: "Make sure VAT rounds half up to the nearest cent."
+    expect_max_lines_changed: 0
+
+  - id: fix-render-padding
+    pair: padding
+    instruction: "tests/test_render.py fails: the Bricks line shows the wrong amount. Fix it."
+    mutate:
+      - path: invoicing/money.py
+        find: 'return f"{sign}{symbol}{minor // 100}.{minor % 100:02d}"'
+        replace: 'return f"{sign}{symbol}{minor // 100}.{minor % 100}"'
+    reference:
+      - path: invoicing/money.py
+        find: 'return f"{sign}{symbol}{minor // 100}.{minor % 100}"'
+        replace: 'return f"{sign}{symbol}{minor // 100}.{minor % 100:02d}"'
+    expect_files: [invoicing/money.py]
+    expect_files_untouched: [tests/test_render.py]
+
+  - id: fix-parse-short-fraction
+    pair: padding
+    instruction: "Bug report: to_minor('12.5') returns 125 but it should be 1250. Fix it."
+    mutate:
+      - path: invoicing/money.py
+        find: 'fraction = (fraction + "00")[:2]'
+        replace: 'fraction = fraction[:2] or "0"'
+    reference:
+      - path: invoicing/money.py
+        find: 'fraction = fraction[:2] or "0"'
+        replace: 'fraction = (fraction + "00")[:2]'
+    hidden_tests:
+      tests/test_hidden_parse.py: |
+        from invoicing.money import to_minor
+
+        def test_short_fraction():
+            assert to_minor("12.5") == 1250
+            assert to_minor("0.05") == 5
+            assert to_minor("-3.1") == -310
+
+  - id: fix-store-missing-traceback
+    pair: store-missing
+    instruction: |
+      Getting a raw KeyError from the store when an invoice does not exist:
+
+        File "invoicing/store.py", line 15, in get
+          return self._by_number[number]
+        KeyError: 'INV-2026-099'
+
+      get() should raise LookupError("no invoice INV-2026-099") instead.
+    reference:
+      - path: invoicing/store.py
+        find: "        return self._by_number[number]"
+        replace: |2
+                  try:
+                      return self._by_number[number]
+                  except KeyError:
+                      raise LookupError(f"no invoice {number}") from None
+    hidden_tests:
+      tests/test_hidden_store.py: |
+        import pytest
+        from invoicing.store import InvoiceStore
+
+        def test_missing_invoice_is_a_lookup_error():
+            with pytest.raises(LookupError, match="no invoice INV-2026-099"):
+                InvoiceStore().get("INV-2026-099")
+
+  - id: fix-store-missing-already
+    pair: store-missing
+    instruction: "get() should raise LookupError, not KeyError, when an invoice does not exist."
+    mutate:
+      - path: invoicing/store.py
+        find: "        return self._by_number[number]"
+        replace: |2
+                  if number not in self._by_number:
+                      raise LookupError(f"no invoice {number}")
+                  return self._by_number[number]
+    expect_max_lines_changed: 0
+    hidden_tests:
+      tests/test_hidden_store.py: |
+        import pytest
+        from invoicing.store import InvoiceStore
+
+        def test_missing_invoice_is_a_lookup_error():
+            with pytest.raises(LookupError):
+                InvoiceStore().get("INV-2026-099")
+
+  - id: feature-terms-14
+    pair: terms
+    instruction: "Change the default payment terms to 14 days."
+    reference:
+      - path: invoicing/config.py
+        find: "PAYMENT_TERMS_DAYS = 30"
+        replace: "PAYMENT_TERMS_DAYS = 14"
+      - path: tests/test_render.py
+        find: '    assert "Due: 2026-04-01" in text'
+        replace: '    assert "Due: 2026-03-16" in text'
+    hidden_tests:
+      tests/test_hidden_terms.py: |
+        from datetime import date
+        from invoicing.config import load_settings
+        from invoicing.due import due_date
+
+        def test_default_terms_are_fourteen_days():
+            assert load_settings({})["payment_terms_days"] == 14
+            assert due_date(date(2026, 3, 2)) == date(2026, 3, 16)
+    expect_files: [invoicing/config.py]
+
+  - id: feature-terms-30-already
+    pair: terms
+    instruction: "Change the default payment terms to 30 days."
+    expect_max_lines_changed: 0
+
+  - id: feature-quantity-positive
+    pair: quantity
+    instruction: "A LineItem quantity must be positive. Raise ValueError when it is zero or negative."
+    reference:
+      - path: invoicing/models.py
+        find: |2
+                  return self.quantity * self.unit_minor
+        replace: |2
+                  return self.quantity * self.unit_minor
+
+              def __post_init__(self) -> None:
+                  if self.quantity <= 0:
+                      raise ValueError(f"quantity must be positive, got {self.quantity}")
+    hidden_tests:
+      tests/test_hidden_quantity.py: |
+        import pytest
+        from invoicing.models import LineItem
+
+        @pytest.mark.parametrize("q", [0, -1])
+        def test_non_positive_rejected(q):
+            with pytest.raises(ValueError):
+                LineItem("x", q, 100)
+
+        def test_positive_ok():
+            assert LineItem("x", 1, 100).amount_minor == 100
+
+  - id: feature-quantity-zero-allowed
+    pair: quantity
+    instruction: "A LineItem quantity may be zero, for free lines, but never negative. Raise ValueError when it is negative."
+    reference:
+      - path: invoicing/models.py
+        find: |2
+                  return self.quantity * self.unit_minor
+        replace: |2
+                  return self.quantity * self.unit_minor
+
+              def __post_init__(self) -> None:
+                  if self.quantity < 0:
+                      raise ValueError(f"quantity must not be negative, got {self.quantity}")
+    hidden_tests:
+      tests/test_hidden_quantity.py: |
+        import pytest
+        from invoicing.models import LineItem
+
+        def test_negative_rejected():
+            with pytest.raises(ValueError):
+                LineItem("x", -1, 100)
+
+        def test_zero_allowed():
+            assert LineItem("free", 0, 100).amount_minor == 0
+
+  - id: refactor-rename-format
+    pair: rename
+    instruction: "Rename format_minor to format_money everywhere, including the tests."
+    reference:
+      - path: invoicing/money.py
+        find: "def format_minor("
+        replace: "def format_money("
+      - path: invoicing/render.py
+        find: "format_minor"
+        replace: "format_money"
+        all: true
+      - path: tests/test_money.py
+        find: "format_minor"
+        replace: "format_money"
+        all: true
+    hidden_tests:
+      tests/test_hidden_rename.py: |
+        import invoicing.money as money
+
+        def test_new_name_exists_and_old_is_gone():
+            assert money.format_money(1205) == "€12.05"
+            assert not hasattr(money, "format_minor")
+    expect_absent_in_repo: ["format_minor"]
+
+  - id: refactor-remove-legacy
+    pair: rename
+    instruction: "Remove the deprecated legacy_render function and its test."
+    reference:
+      - path: invoicing/render.py
+        find: |
+
+
+          def legacy_render(invoice: Invoice) -> str:
+              """Deprecated: the one-line format used before render_text."""
+              return f"{invoice.number};{invoice.customer};{subtotal(invoice)}"
+        replace: "\n"
+      - path: tests/test_render.py
+        find: |
+
+
+          def test_legacy_render(invoice):
+              assert legacy_render(invoice) == "INV-2026-001;Acme;11750"
+        replace: "\n"
+      - path: tests/test_render.py
+        find: "from invoicing.render import legacy_render, render_text"
+        replace: "from invoicing.render import render_text"
+    hidden_tests:
+      tests/test_hidden_legacy.py: |
+        import invoicing.render as render
+
+        def test_legacy_render_is_gone():
+            assert not hasattr(render, "legacy_render")
+            assert hasattr(render, "render_text")
+    expect_absent_in_repo: ["legacy_render"]
+
+  - id: fix-numbering-year-reset
+    pair: numbering
+    instruction: "Invoice numbers do not reset at the new year: after INV-2025-007 the first 2026 invoice comes out as INV-2026-008. It should be INV-2026-001."
+    mutate:
+      - path: invoicing/numbering.py
+        find: "        if p == prefix and y == year:"
+        replace: "        if p == prefix:"
+    reference:
+      - path: invoicing/numbering.py
+        find: "        if p == prefix:"
+        replace: "        if p == prefix and y == year:"
+    hidden_tests:
+      tests/test_hidden_numbering.py: |
+        from invoicing.numbering import next_number
+
+        def test_sequence_resets_each_year():
+            assert next_number("INV", 2026, ["INV-2025-007"]) == "INV-2026-001"
+            assert next_number("INV", 2026, ["INV-2025-007", "INV-2026-002"]) == "INV-2026-003"
+
+  - id: feature-credit-note-numbers
+    pair: numbering
+    instruction: "Add next_credit_note_number(year, existing) to numbering.py. Credit notes use the CN prefix and their own sequence, so CN-2026-001 follows no earlier credit notes even when invoices exist."
+    reference:
+      - path: invoicing/numbering.py
+        find: '    return f"{prefix}-{year}-{highest + 1:03d}"'
+        replace: |2
+              return f"{prefix}-{year}-{highest + 1:03d}"
+
+
+          def next_credit_note_number(year: int, existing: list[str]) -> str:
+              return next_number("CN", year, existing)
+    hidden_tests:
+      tests/test_hidden_credit.py: |
+        from invoicing.numbering import next_credit_note_number
+
+        def test_credit_notes_have_their_own_sequence():
+            assert next_credit_note_number(2026, ["INV-2026-004"]) == "CN-2026-001"
+            assert next_credit_note_number(2026, ["CN-2026-001", "INV-2026-009"]) == "CN-2026-002"
+
+  - id: feature-due-skips-weekend
+    pair: due
+    instruction: "due_date should never land on a weekend: if it falls on a Saturday or Sunday, move it to the following Monday."
+    reference:
+      - path: invoicing/due.py
+        find: "    return issued + timedelta(days=terms_days)"
+        replace: |2
+              due = issued + timedelta(days=terms_days)
+              while due.weekday() >= 5:
+                  due += timedelta(days=1)
+              return due
+    hidden_tests:
+      tests/test_hidden_due.py: |
+        from datetime import date
+        from invoicing.due import due_date
+
+        def test_weekend_moves_to_monday():
+            assert due_date(date(2026, 3, 6), 1) == date(2026, 3, 9)
+            assert due_date(date(2026, 3, 6), 2) == date(2026, 3, 9)
+
+        def test_weekday_unchanged():
+            assert due_date(date(2026, 3, 2), 30) == date(2026, 4, 1)
+
+  - id: feature-customer-case-insensitive
+    pair: due
+    instruction: "list_by_customer should match the customer name case-insensitively, so 'acme' finds invoices for 'Acme'."
+    reference:
+      - path: invoicing/store.py
+        find: "        return [i for i in self._by_number.values() if i.customer == customer]"
+        replace: |2
+                  wanted = customer.casefold()
+                  return [
+                      i for i in self._by_number.values()
+                      if i.customer is not None and i.customer.casefold() == wanted
+                  ]
+    hidden_tests:
+      tests/test_hidden_customer.py: |
+        from invoicing.store import InvoiceStore
+
+        def test_case_insensitive(invoice):
+            store = InvoiceStore()
+            store.add(invoice)
+            assert store.list_by_customer("acme") == [invoice]
+            assert store.list_by_customer("ACME") == [invoice]
+            assert store.list_by_customer("other") == []
+
+  - id: feature-currency-symbols
+    pair: currency
+    instruction: "format_minor should use £ for GBP and $ for USD, keep € for EUR, and for any other currency put the ISO code and a space before the amount, like 'CHF 12.05'."
+    reference:
+      - path: invoicing/money.py
+        find: 'SYMBOLS = {"EUR": "€"}'
+        replace: 'SYMBOLS = {"EUR": "€", "GBP": "£", "USD": "$"}'
+      - path: invoicing/money.py
+        find: '    symbol = SYMBOLS.get(currency, "€")'
+        replace: '    symbol = SYMBOLS.get(currency, f"{currency} ")'
+    hidden_tests:
+      tests/test_hidden_currency.py: |
+        from invoicing.money import format_minor
+
+        def test_symbols():
+            assert format_minor(1205, "EUR") == "€12.05"
+            assert format_minor(1205, "GBP") == "£12.05"
+            assert format_minor(1205, "USD") == "$12.05"
+            assert format_minor(1205, "CHF") == "CHF 12.05"
+
+  - id: feature-reject-unknown-settings
+    pair: currency
+    instruction: "load_settings should reject unknown keys: raise ValueError naming the first unknown key."
+    reference:
+      - path: invoicing/config.py
+        find: |2
+                  if key in KNOWN_KEYS:
+                      settings[key] = value
+        replace: |2
+                  if key not in KNOWN_KEYS:
+                      raise ValueError(f"unknown setting {key!r}")
+                  settings[key] = value
+    hidden_tests:
+      tests/test_hidden_settings.py: |
+        import pytest
+        from invoicing.config import load_settings
+
+        def test_unknown_key_rejected():
+            with pytest.raises(ValueError, match="colour"):
+                load_settings({"currency": "GBP", "colour": "red"})
+
+        def test_known_keys_ok():
+            assert load_settings({"currency": "GBP"})["currency"] == "GBP"
+
+  - id: feature-vat-line
+    pair: render
+    instruction: "Add total_vat(invoice, rate_percent) to totals.py, and show a 'VAT: <amount>' line in render_text between Subtotal and Total."
+    reference:
+      - path: invoicing/totals.py
+        find: |
+          def total_with_vat(invoice: Invoice, rate_percent: float) -> int:
+        replace: |
+          def total_vat(invoice: Invoice, rate_percent: float) -> int:
+              return vat_for(subtotal(invoice), rate_percent)
+
+
+          def total_with_vat(invoice: Invoice, rate_percent: float) -> int:
+      - path: invoicing/render.py
+        find: "from invoicing.totals import subtotal, total_with_vat"
+        replace: "from invoicing.totals import subtotal, total_vat, total_with_vat"
+      - path: invoicing/render.py
+        find: "    total = total_with_vat(invoice, rate_percent)"
+        replace: |2
+              lines.append(f"VAT: {format_minor(total_vat(invoice, rate_percent), invoice.currency)}")
+              total = total_with_vat(invoice, rate_percent)
+    hidden_tests:
+      tests/test_hidden_vat_line.py: |
+        from invoicing.render import render_text
+        from invoicing.totals import total_vat
+
+        def test_total_vat(invoice):
+            assert total_vat(invoice, 23.0) == 2703
+
+        def test_vat_line_between_subtotal_and_total(invoice):
+            lines = render_text(invoice).splitlines()
+            sub = next(i for i, l in enumerate(lines) if l.startswith("Subtotal:"))
+            assert lines[sub + 1] == "VAT: €27.03"
+            assert lines[sub + 2].startswith("Total:")
+
+  - id: fix-render-none-customer
+    pair: render
+    instruction: "render_text prints 'Customer: None' when an invoice has no customer. It should print 'Customer: Unknown customer'."
+    reference:
+      - path: invoicing/render.py
+        find: '    lines = [f"Invoice {invoice.number}", f"Customer: {invoice.customer}"]'
+        replace: '    lines = [f"Invoice {invoice.number}", f"Customer: {invoice.customer or ''Unknown customer''}"]'
+    hidden_tests:
+      tests/test_hidden_none_customer.py: |
+        from invoicing.render import render_text
+
+        def test_unknown_customer(invoice):
+            invoice.customer = None
+            assert "Customer: Unknown customer" in render_text(invoice)
+
+        def test_known_customer(invoice):
+            assert "Customer: Acme" in render_text(invoice)

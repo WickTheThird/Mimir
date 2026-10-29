@@ -1,0 +1,1422 @@
+"""A coding task as a fixed procedure: locate, reproduce, change, check, repair, stop."""
+
+from __future__ import annotations
+
+import ast
+import asyncio
+import builtins
+import difflib
+import itertools
+import json
+import keyword
+import re
+import subprocess
+import sys
+import time
+from collections import defaultdict
+from collections.abc import Callable
+from dataclasses import dataclass, field, fields
+from pathlib import Path
+from typing import Any
+
+from mimir.decide import Choice, decide_async
+from mimir.llm.base import GenerationOptions, LLMMessage, ModelError
+from mimir.logging import get_logger
+from mimir.tools.code import find_span, reindent, scrubbed_env
+from mimir.worktree.manager import home_for
+
+log = get_logger(__name__)
+
+MAX_ROUNDS = 3
+SAMPLES = (("symbol", 0.0), ("replace", 0.0), ("symbol", 0.7))
+MAX_FILES = 6
+LINE_BUDGET = 700
+WHOLE_FILE_LINES = 260
+EXCERPT_CHARS = 2400
+SOURCE_SUFFIXES = (".py", ".go", ".ts", ".tsx", ".js", ".rb", ".rs", ".java", ".kt")
+
+TEST_PATH = re.compile(
+    r"(^|/)(tests?|spec|__tests__)/|(^|/)test_[^/]*$|_test\.\w+$|\.(test|spec)\.\w+$"
+)
+FRAME = re.compile(
+    r'File "([^"]+)", line (\d+)|(?<![\w/.-])([\w./-]+\.(?:py|go|ts|tsx|js|rb|rs)):(\d+)'
+)
+PATH_WORD = re.compile(r"(?<![\w/.-])([\w/.-]+\.(?:py|go|ts|tsx|js|rb|rs|java|kt))\b")
+FAILED = re.compile(r"^(?:FAILED|ERROR) (\S+)|^--- FAIL: (\S+)", re.M)
+RENAME = re.compile(r"\brename\s+`?([A-Za-z_]\w*)`?\s+(?:to|as|into)\s+`?([A-Za-z_]\w*)`?", re.I)
+REMOVE = re.compile(
+    r"\b(?:remove|delete|drop)\s+(?:the\s+)?(?:deprecated\s+|unused\s+|old\s+|legacy\s+)?"
+    r"`?([A-Za-z_]\w*)`?(?:\s+(?:function|method|class|helper|constant))?",
+    re.I,
+)
+IDENT = re.compile(
+    r"`([A-Za-z_]\w*)`|\b([A-Za-z_][A-Za-z0-9]*(?:_[A-Za-z0-9]+)+)\b"
+    r"|\b([A-Z][a-z0-9]+(?:[A-Z][a-z0-9]*)+)\b|\b([a-z_]\w*)\("
+)
+KNOWN = frozenset(dir(builtins)) | frozenset(keyword.kwlist)
+STOP = frozenset(
+    re.findall(
+        r"\w+",
+        """
+about after again also always another before being below between both cannot change
+could default does done each even every fails fixes from have here instead into just
+like make might more most must need never only other over same should since some still
+such than that their them then there these they this those through under until using
+very want were what when where which while will with without would your code function
+file files test tests bug report returns return comes show shows instead print prints
+added adding
+""",
+    )
+)
+WITH_TESTS = re.compile(r"\b(?:and|with|plus|including)\s+(?:its|their|the)?\s*tests?\b", re.I)
+
+EDIT_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "edits": {
+            "type": "array",
+            "maxItems": 12,
+            "items": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string"},
+                    "find": {"type": "string"},
+                    "replace": {"type": "string"},
+                },
+                "required": ["path", "find", "replace"],
+                "additionalProperties": False,
+            },
+        },
+    },
+    "required": ["edits"],
+    "additionalProperties": False,
+}
+
+SYSTEM = """You change code so it does what the task asks.
+
+You are shown the task, what the tests say, and the files you may edit.
+Reply with JSON: {"edits": [{"path": ..., "find": ..., "replace": ...}]}.
+
+Each edit replaces one snippet. `find` is copied character for character
+from the file as shown, indentation included, two to six lines long so it
+occurs once. `replace` is what goes there instead, whole and runnable.
+To add code, put the line it goes after in `find` and repeat that line at
+the start of `replace`. To create a new file, give its path and an empty
+`find`.
+
+Change only what the task needs. Keep the file's style. Failing tests the
+task points at are the specification: make the code satisfy them, never
+edit them. Write real code, never placeholders."""
+
+SYMBOL_SYSTEM = """You change code so it does what the task asks.
+
+You are shown the task, what the tests say, and the files you may edit.
+Reply with JSON: {"changes": [{"target": ..., "code": ...}]}.
+
+A target names one function, class, method, constant or import block in
+a file, from the list you are given. `code` is the complete new source of
+that target, written as it should appear in the file. Replacing a class
+means giving the whole class. To add new code after everything in a file,
+use that file's `<end>` target. To add an import, give the file's whole
+`<imports>` block with the new line in it.
+
+Change only what the task needs. Keep the file's style. Failing tests the
+task points at are the specification: make the code satisfy them, never
+edit them. Write real code, never placeholders."""
+
+
+@dataclass(slots=True)
+class TestRun:
+    passed: bool | None
+    failing: list[str]
+    output: str
+    command: str
+    seconds: float = 0.0
+
+
+@dataclass(slots=True)
+class Report:
+    outcome: str = "blocked"
+    reason: str = ""
+    method: str = ""
+    rounds: int = 0
+    files: list[str] = field(default_factory=list)
+    failing_before: list[str] = field(default_factory=list)
+    failing_after: list[str] = field(default_factory=list)
+    stages: list[dict[str, Any]] = field(default_factory=list)
+    test_command: str = ""
+    listener: Callable[[dict[str, Any]], None] | None = field(default=None, repr=False)
+
+    def stage(self, name: str, started: float, **detail: Any) -> None:
+        entry = {"stage": name, "seconds": round(time.time() - started, 1), **detail}
+        self.stages.append(entry)
+        if self.listener is not None:
+            self.listener(entry)
+
+    def as_dict(self) -> dict[str, Any]:
+        return {f.name: getattr(self, f.name) for f in fields(self) if f.name != "listener"}
+
+    def markdown(self) -> str:
+        head = {"done": "Done", "already_done": "Already done", "blocked": "Blocked"}[self.outcome]
+        lines = [f"**{head}.** {self.reason}".rstrip()]
+        if self.files:
+            lines.append("Changed: " + ", ".join(f"`{f}`" for f in self.files))
+        if self.test_command:
+            before, after = len(self.failing_before), len(self.failing_after)
+            lines.append(
+                f"Tests: {before} failing before, {after} failing after (`{self.test_command}`)"
+            )
+        if self.failing_after:
+            lines.append("Still failing: " + ", ".join(f"`{t}`" for t in self.failing_after[:6]))
+        return "\n\n".join(lines)
+
+
+def describe_stage(entry: dict[str, Any]) -> str:
+    name = entry.get("stage")
+    attempt = f"Attempt {entry.get('round')}.{int(entry.get('sample', 0)) + 1}"
+    if name == "reproduce":
+        if entry.get("passed") is None and not entry.get("failing"):
+            return "Ran the tests: none could run"
+        failing = entry.get("failing", 0)
+        return f"Ran the tests: {failing} failing" if failing else "Ran the tests: all pass"
+    if name == "rename":
+        return f"Renamed by code in {len(entry.get('files', []))} files"
+    if name == "remove":
+        problem = entry.get("problem")
+        return f"Removed by code from {len(entry.get('files', []))} files" + (
+            f" ({problem})" if problem else ""
+        )
+    if name == "locate":
+        return "Found the code: " + (", ".join(entry.get("editable", [])) or "nothing yet")
+    if name == "update_assertions":
+        return f"Updated {len(entry.get('updates', []))} assertions of the old behaviour, " + (
+            "tests pass" if entry.get("passed") else f"{entry.get('failing', 0)} tests failing"
+        )
+    if name == "already_done":
+        return "Checked whether it is already done: " + ("yes" if entry.get("verdict") else "no")
+    if name == "edit":
+        problems = entry.get("problems") or [entry.get("error", "no usable edit")]
+        return f"{attempt}: no usable edit ({str(problems[0])[:90]})"
+    if name == "check":
+        changed = ", ".join(entry.get("changed", []))
+        if entry.get("passed") and not entry.get("undefined"):
+            return f"{attempt}: changed {changed}, tests pass"
+        return f"{attempt}: changed {changed}, {entry.get('failing', 0)} tests failing"
+    return str(name)
+
+
+def _git(root: Path, *args: str) -> str:
+    return subprocess.run(
+        ["git", "-C", str(root), *args], capture_output=True, text=True, check=False
+    ).stdout
+
+
+def tracked_files(root: Path) -> list[str]:
+    listed = _git(root, "ls-files", "--cached", "--others", "--exclude-standard").splitlines()
+    return [p for p in listed if p.endswith(SOURCE_SUFFIXES) and (root / p).is_file()]
+
+
+def is_test(path: str) -> bool:
+    return bool(TEST_PATH.search(path))
+
+
+def detect_test_command(root: Path) -> str:
+    if (root / "go.mod").exists():
+        return "go test ./..."
+    package = root / "package.json"
+    if package.exists() and '"test"' in package.read_text(encoding="utf-8", errors="replace"):
+        return "npm test --silent"
+    markers = ("pytest.ini", "pyproject.toml", "setup.cfg", "tox.ini", "conftest.py")
+    if any((root / m).exists() for m in markers) or (root / "tests").is_dir():
+        return "python -m pytest -q -p no:cacheprovider"
+    return ""
+
+
+def python_for(root: Path, source_root: Path | None = None) -> str:
+    for base in (root, source_root):
+        if base is not None and (Path(base) / ".venv" / "bin" / "python").exists():
+            return str(Path(base) / ".venv" / "bin" / "python")
+    return sys.executable
+
+
+def run_suite(root: Path, command: str, python: str, timeout: int = 600) -> TestRun:
+    started = time.time()
+    cmd = re.sub(r"^python3?(?=\s)", python, command.strip())
+    env = scrubbed_env(root)
+    paths = [str(root)] + ([str(root / "src")] if (root / "src").is_dir() else [])
+    env["PYTHONPATH"] = ":".join(paths)
+    try:
+        proc = subprocess.run(
+            cmd,
+            shell=True,
+            cwd=str(root),
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        return TestRun(None, [], f"tests exceeded {timeout}s", cmd, round(time.time() - started, 1))
+    output = (proc.stdout or "") + (proc.stderr or "")
+    failing = sorted({a or b for a, b in FAILED.findall(output)})
+    passed = None if proc.returncode in (4, 5, 127) else proc.returncode == 0
+    return TestRun(passed, failing, output, cmd, round(time.time() - started, 1))
+
+
+def failure_excerpt(output: str, limit: int = EXCERPT_CHARS) -> str:
+    keep = []
+    for line in output.splitlines():
+        if (
+            re.match(r"^_{3,} .+ _{3,}$", line)
+            or line.startswith(("E ", ">"))
+            or re.match(r"^\S+\.\w+:\d+:", line)
+            or line.startswith(("FAILED", "ERROR", "--- FAIL"))
+            or "Error" in line[:40]
+        ):
+            keep.append(line.rstrip())
+    text = "\n".join(dict.fromkeys(keep)) if keep else "\n".join(output.splitlines()[-40:])
+    return text[-limit:]
+
+
+ASSERTION = re.compile(r"^E\s+(?:AssertionError: )?assert (.+?) (==|!=|not in|in) (.+)$")
+WHERE = re.compile(r"^E\s+[+-]?\s*where (.+?) = (.+)$")
+
+
+def _literal(text: str) -> Any:
+    try:
+        return ast.literal_eval(text)
+    except (ValueError, SyntaxError):
+        return text
+
+
+def expectation_gaps(output: str, limit: int = 6) -> list[str]:
+    gaps: list[str] = []
+    lines = output.splitlines()
+    for index, line in enumerate(lines):
+        match = ASSERTION.match(line)
+        if not match:
+            continue
+        left, op, right = match.group(1), match.group(2), match.group(3)
+        called = next(
+            (
+                w.group(2)
+                for w in map(WHERE.match, lines[index + 1 : index + 4])
+                if w and w.group(1) == left
+            ),
+            None,
+        )
+        if op == "in":
+            needle, haystack = _literal(left), _literal(right)
+            if isinstance(needle, str) and isinstance(haystack, str):
+                close = difflib.get_close_matches(needle.strip(), haystack.splitlines(), 1, 0.4)
+                nearest = f"; the closest line is {close[0]!r}" if close else ""
+                gaps.append(f"expected the output to contain {needle!r}{nearest}")
+                continue
+        source = f"`{called}` returned" if called else "got"
+        if op == "==":
+            gaps.append(f"{source} {left}, the test expects {right}")
+        else:
+            gaps.append(f"{source} {left}, the test expects it {op} {right}")
+    return list(dict.fromkeys(gaps))[:limit]
+
+
+def _relative(root: Path, raw: str, files: set[str]) -> str | None:
+    raw = raw.strip()
+    try:
+        candidate = (
+            Path(raw).resolve().relative_to(root.resolve()).as_posix()
+            if raw.startswith("/")
+            else raw
+        )
+    except ValueError:
+        candidate = raw
+    candidate = candidate.removeprefix("./")
+    if candidate in files:
+        return candidate
+    tails = [f for f in files if f.endswith("/" + candidate) or f.rsplit("/", 1)[-1] == candidate]
+    return tails[0] if len(tails) == 1 else None
+
+
+def _grep_word(root: Path, word: str) -> list[tuple[str, int, str]]:
+    out = _git(root, "grep", "-n", "-w", "--untracked", "-I", "-e", word)
+    hits = []
+    for line in out.splitlines():
+        path, _, rest = line.partition(":")
+        number, _, text = rest.partition(":")
+        if number.isdigit() and path.endswith(SOURCE_SUFFIXES):
+            hits.append((path, int(number), text))
+    return hits
+
+
+def _defines(text: str, word: str) -> bool:
+    name = re.escape(word)
+    keyword_form = (
+        rf"^\s*(?:async\s+def|def|class|func|type|function|const|let|var|fn|struct)\s+{name}\b"
+    )
+    pattern = rf"{keyword_form}|^\s*{name}\s*[:=]"
+    return bool(re.search(pattern, text))
+
+
+@dataclass(slots=True)
+class Located:
+    editable: list[str]
+    spec: dict[str, str]
+    reasons: dict[str, list[str]]
+    new_names: list[str]
+
+
+def _imported_modules(root: Path, test_path: str, files: set[str]) -> list[str]:
+    try:
+        tree = ast.parse((root / test_path).read_text(encoding="utf-8"))
+    except (SyntaxError, OSError):
+        return []
+    found = []
+    for node in ast.walk(tree):
+        modules = []
+        if isinstance(node, ast.ImportFrom) and node.module:
+            modules = [node.module]
+        elif isinstance(node, ast.Import):
+            modules = [a.name for a in node.names]
+        for module in modules:
+            base = module.replace(".", "/")
+            for candidate in (f"{base}.py", f"src/{base}.py", f"{base}/__init__.py"):
+                if candidate in files:
+                    found.append(candidate)
+    return found
+
+
+def _test_source(root: Path, test_id: str) -> str:
+    path, _, name = test_id.partition("::")
+    name = name.split("[")[0].split("::")[-1]
+    try:
+        text = (root / path).read_text(encoding="utf-8")
+        tree = ast.parse(text)
+    except (SyntaxError, OSError):
+        return ""
+    for node in ast.walk(tree):
+        if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef) and node.name == name:
+            return "\n".join(
+                text.splitlines()[node.lineno - 1 - len(node.decorator_list) : node.end_lineno]
+            )
+    return ""
+
+
+def locate(root: Path, instruction: str, baseline: TestRun) -> Located:
+    files = tracked_files(root)
+    fileset = set(files)
+    score: dict[str, float] = defaultdict(float)
+    reasons: dict[str, list[str]] = defaultdict(list)
+
+    def credit(path: str, points: float, why: str) -> None:
+        score[path] += points
+        if why not in reasons[path]:
+            reasons[path].append(why)
+
+    evidence = instruction + "\n" + (baseline.output if baseline.failing else "")
+    for match in FRAME.finditer(evidence):
+        raw, number = (
+            (match.group(1), match.group(2)) if match.group(1) else (match.group(3), match.group(4))
+        )
+        rel = _relative(root, raw, fileset)
+        if rel and not is_test(rel):
+            credit(rel, 6, f"in a traceback at line {number}")
+    for match in PATH_WORD.finditer(instruction):
+        rel = _relative(root, match.group(1), fileset)
+        if rel:
+            credit(rel, 5, "named in the task")
+    new_names = []
+    named = " ".join(m.group(1) for m in PATH_WORD.finditer(instruction))
+    for word in identifiers(instruction):
+        if word in named:
+            continue
+        hits = _grep_word(root, word)
+        if not hits:
+            if "_" in word or any(c.isupper() for c in word[1:]):
+                new_names.append(word)
+            continue
+        defined = {p for p, _, text in hits if _defines(text, word)}
+        for path in defined:
+            credit(path, 4, f"defines {word}")
+        for path in {p for p, _, _ in hits} - defined:
+            if not is_test(path):
+                credit(path, 1, f"uses {word}")
+    words = terms(instruction)
+    for first, second in itertools.pairwise(words):
+        for path in _grep_files(root, f"{first}_{second}"):
+            if not is_test(path):
+                credit(path, 3, f"mentions {first}_{second}")
+    for word in words:
+        found = [p for p in _grep_files(root, word) if not is_test(p)]
+        for path in found:
+            credit(path, min(2.0, 2.0 / len(found)), f"mentions {word}")
+    spec: dict[str, str] = {}
+    for test_id in baseline.failing[:6]:
+        test_path = test_id.partition("::")[0]
+        source = _test_source(root, test_id)
+        if source:
+            spec[test_id] = source
+        if test_path in fileset:
+            for module in _imported_modules(root, test_path, fileset):
+                if not is_test(module):
+                    credit(module, 2, f"imported by failing {test_path}")
+            for word in set(re.findall(r"\b([a-z_][a-z0-9_]{2,})\(", source)):
+                for path, _, text in _grep_word(root, word):
+                    if not is_test(path) and _defines(text, word):
+                        credit(path, 3, f"defines {word}, called by the failing test")
+    for test_path in {p for p in score if is_test(p)}:
+        score.pop(test_path, None)
+    leaders = sorted(score, key=lambda p: (-score[p], p))[:2]
+    for leader in leaders:
+        if leader.endswith(".py"):
+            for module in _imported_modules(root, leader, fileset):
+                if not is_test(module) and module != leader:
+                    credit(module, 0.5, f"imported by {leader}")
+    ranked = sorted(score, key=lambda p: (-score[p], p))
+    floor = score[ranked[0]] * 0.25 if ranked else 0
+    chosen, lines = [], 0
+    for path in [p for p in ranked if score[p] >= floor]:
+        size = len((root / path).read_text(encoding="utf-8", errors="replace").splitlines())
+        if chosen and (
+            len(chosen) >= MAX_FILES or lines + min(size, WHOLE_FILE_LINES) > LINE_BUDGET
+        ):
+            break
+        chosen.append(path)
+        lines += min(size, WHOLE_FILE_LINES)
+    return Located(chosen, spec, {p: reasons[p] for p in chosen}, new_names)
+
+
+def identifiers(text: str) -> list[str]:
+    found = []
+    for match in IDENT.finditer(text):
+        word = next(g for g in match.groups() if g)
+        if len(word) >= 3 and word not in KNOWN and not word.isupper():
+            found.append(word)
+    return list(dict.fromkeys(found))
+
+
+def terms(text: str) -> list[str]:
+    words = []
+    for word in re.findall(r"[a-z]{3,}", text.lower()):
+        if word in STOP:
+            continue
+        if len(word) > 4 and word.endswith("s") and not word.endswith("ss"):
+            word = word[:-1]
+        words.append(word)
+    return list(dict.fromkeys(words))
+
+
+def _grep_files(root: Path, term: str) -> list[str]:
+    out = _git(root, "grep", "-l", "-i", "-F", "--untracked", "-I", "-e", term)
+    return [p for p in out.splitlines() if p.endswith(SOURCE_SUFFIXES)]
+
+
+def rename_everywhere(root: Path, old: str, new: str) -> list[str]:
+    distinctive = "_" in old.strip("_") or any(c.isupper() for c in old[1:])
+    pattern = (
+        rf"(?<![A-Za-z0-9]){re.escape(old)}(?![A-Za-z0-9])"
+        if distinctive
+        else rf"\b{re.escape(old)}\b"
+    )
+    changed = []
+    for path in sorted(_grep_files(root, old)):
+        target = root / path
+        text = target.read_text(encoding="utf-8")
+        updated = re.sub(pattern, new, text)
+        if updated != text:
+            target.write_text(updated, encoding="utf-8")
+            changed.append(path)
+    return changed
+
+
+def _drop_lines(text: str, start: int, end: int) -> str:
+    lines = text.splitlines(keepends=True)
+    kept = lines[: start - 1] + lines[end:]
+    joined = "".join(kept)
+    joined = re.sub(r"\n{4,}", "\n\n\n", joined)
+    return joined.rstrip("\n") + "\n" if joined.strip() else ""
+
+
+def _definition_span(tree: ast.AST, name: str) -> tuple[int, int] | None:
+    for node in ast.walk(tree):
+        if (
+            isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef)
+            and node.name == name
+        ):
+            first = min([node.lineno] + [d.lineno for d in node.decorator_list])
+            return first, node.end_lineno or node.lineno
+    return None
+
+
+def _without_import(text: str, name: str) -> str:
+    def fix(match: re.Match[str]) -> str:
+        names = [n.strip() for n in match.group(2).split(",") if n.strip() and n.strip() != name]
+        return f"{match.group(1)}{', '.join(names)}\n" if names else ""
+
+    return re.sub(
+        rf"^(from\s+[\w.]+\s+import\s+)([^\n(]*\b{re.escape(name)}\b[^\n]*)\n",
+        fix,
+        text,
+        flags=re.M,
+    )
+
+
+def remove_definition(root: Path, name: str, with_tests: bool) -> tuple[list[str], str]:
+    changed: list[str] = []
+    for path in sorted({p for p, _, text in _grep_word(root, name) if _defines(text, name)}):
+        if not path.endswith(".py") or is_test(path):
+            continue
+        text = (root / path).read_text(encoding="utf-8")
+        span = _definition_span(ast.parse(text), name)
+        if span:
+            (root / path).write_text(_drop_lines(text, *span), encoding="utf-8")
+            changed.append(path)
+    if not changed:
+        return [], f"nothing defines {name} as a Python function or class"
+    for path in sorted({p for p, _, _ in _grep_word(root, name)}):
+        if not is_test(path) or not path.endswith(".py"):
+            continue
+        if not with_tests:
+            continue
+        text = (root / path).read_text(encoding="utf-8")
+        tree = ast.parse(text)
+        spans = [
+            (min([n.lineno] + [d.lineno for d in n.decorator_list]), n.end_lineno or n.lineno)
+            for n in tree.body
+            if isinstance(n, ast.FunctionDef | ast.AsyncFunctionDef)
+            and re.search(rf"\b{re.escape(name)}\b", ast.get_source_segment(text, n) or "")
+        ]
+        for start, end in sorted(spans, reverse=True):
+            text = _drop_lines(text, start, end)
+        text = _without_import(text, name)
+        (root / path).write_text(text, encoding="utf-8")
+        changed.append(path)
+    remaining = sorted({p for p, _, _ in _grep_word(root, name)})
+    if remaining:
+        return changed, f"{name} is still used in {', '.join(remaining)}"
+    return changed, ""
+
+
+def _show(root: Path, path: str) -> str:
+    target = root / path
+    if not target.exists():
+        return f"--- {path} (does not exist yet)\n"
+    text = target.read_text(encoding="utf-8", errors="replace")
+    lines = text.splitlines()
+    if len(lines) > WHOLE_FILE_LINES:
+        text = (
+            "\n".join(lines[:WHOLE_FILE_LINES])
+            + f"\n... ({len(lines) - WHOLE_FILE_LINES} more lines)"
+        )
+    return f"--- {path}\n{text}\n"
+
+
+def _prompt(
+    root: Path,
+    instruction: str,
+    located: Located,
+    editable: list[str],
+    run: TestRun,
+    feedback: list[str],
+    round_number: int,
+) -> str:
+    parts = [f"Task:\n{instruction.strip()}\n"]
+    if run.failing:
+        label = "Tests failing before any change" if round_number == 1 else "Tests failing now"
+        parts.append(f"{label}: {', '.join(run.failing[:8])}\n{failure_excerpt(run.output)}\n")
+        gaps = expectation_gaps(run.output)
+        if gaps:
+            parts.append("What the assertions show:\n" + "\n".join(f"- {g}" for g in gaps) + "\n")
+    elif run.passed:
+        parts.append("All tests pass now.\n")
+    if located.spec:
+        parts.append(
+            "Failing tests (the specification, do not edit):\n"
+            + "\n\n".join(f"# {k}\n{v}" for k, v in located.spec.items())
+            + "\n"
+        )
+    if located.new_names:
+        parts.append(
+            "Names the task introduces, not defined anywhere yet: "
+            + ", ".join(located.new_names)
+            + "\n"
+        )
+    if feedback:
+        parts.append(
+            "Problems with the last attempt:\n" + "\n".join(f"- {f}" for f in feedback) + "\n"
+        )
+    parts.append("Files you may edit:\n" + "\n".join(_show(root, p) for p in editable))
+    return "\n".join(parts)
+
+
+def clean_path(root: Path, raw: str) -> str:
+    path = raw.strip().strip("`'\"")
+    prefix = str(root.resolve()) + "/"
+    if path.startswith(prefix):
+        path = path[len(prefix) :]
+    return path.removeprefix("./").lstrip("/")
+
+
+def symbols_of(root: Path, path: str) -> list[tuple[str, int, int]]:
+    try:
+        tree = ast.parse((root / path).read_text(encoding="utf-8"))
+    except (SyntaxError, OSError, UnicodeDecodeError):
+        return []
+    found: list[tuple[str, int, int]] = []
+    imports = [n for n in tree.body if isinstance(n, ast.Import | ast.ImportFrom)]
+    if imports:
+        found.append(("<imports>", imports[0].lineno, imports[-1].end_lineno or imports[-1].lineno))
+    for node in tree.body:
+        if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef):
+            start = min([node.lineno] + [d.lineno for d in node.decorator_list])
+            found.append((node.name, start, node.end_lineno or node.lineno))
+            if isinstance(node, ast.ClassDef):
+                for item in node.body:
+                    if isinstance(item, ast.FunctionDef | ast.AsyncFunctionDef):
+                        first = min([item.lineno] + [d.lineno for d in item.decorator_list])
+                        found.append(
+                            (f"{node.name}.{item.name}", first, item.end_lineno or item.lineno)
+                        )
+        elif isinstance(node, ast.Assign | ast.AnnAssign):
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            names = [n.id for n in targets if isinstance(n, ast.Name)]
+            if names:
+                found.append((names[0], node.lineno, node.end_lineno or node.lineno))
+    return found
+
+
+def symbol_targets(root: Path, editable: list[str]) -> list[str]:
+    targets = []
+    for path in editable:
+        if path.endswith(".py") and (root / path).exists():
+            targets += [f"{path}::{name}" for name, _, _ in symbols_of(root, path)]
+            targets.append(f"{path}::<end>")
+    return targets
+
+
+def apply_symbol_changes(root: Path, changes: list[dict[str, Any]]) -> tuple[list[str], list[str]]:
+    by_file: dict[str, list[tuple[str, str]]] = defaultdict(list)
+    problems: list[str] = []
+    for change in changes:
+        path, _, name = str(change.get("target", "")).partition("::")
+        code = str(change.get("code", "")).strip("\n")
+        if not code.strip():
+            problems.append(f"{path}::{name} was given no code")
+            continue
+        by_file[path].append((name, code))
+    changed = []
+    for path, items in by_file.items():
+        target = root / path
+        if not target.exists():
+            problems.append(f"{path} does not exist")
+            continue
+        lines = target.read_text(encoding="utf-8").splitlines()
+        spans = {name: (start, end) for name, start, end in symbols_of(root, path)}
+        tail: list[str] = []
+        placed = []
+        for name, code in items:
+            if name == "<end>":
+                tail.append(code)
+            elif name in spans:
+                placed.append((spans[name], code))
+            else:
+                problems.append(f"{path} has no {name}")
+        for (start, end), code in sorted(placed, key=lambda item: -item[0][0]):
+            actual = "\n".join(lines[start - 1 : end])
+            lines[start - 1 : end] = reindent(actual, code).splitlines()
+        text = "\n".join(lines).rstrip("\n") + "\n"
+        for code in tail:
+            text = text.rstrip("\n") + "\n\n\n" + code.rstrip("\n") + "\n"
+        if text != target.read_text(encoding="utf-8"):
+            target.write_text(text, encoding="utf-8")
+            changed.append(path)
+    return changed, problems
+
+
+def apply_model_edits(
+    root: Path, edits: list[dict[str, Any]], editable: list[str], protected: set[str]
+) -> tuple[list[str], list[str]]:
+    changed: list[str] = []
+    problems: list[str] = []
+    for edit in edits:
+        path = clean_path(root, str(edit.get("path", "")))
+        find, replace = str(edit.get("find", "")), str(edit.get("replace", ""))
+        target = (root / path).resolve()
+        if not path or root.resolve() not in target.parents:
+            problems.append(f"{path!r} is outside the repository")
+            continue
+        if path in protected:
+            problems.append(f"{path} is a failing test the task points at; change the code instead")
+            continue
+        if not target.exists():
+            if find.strip() or path in editable or not replace.strip():
+                problems.append(f"{path} does not exist; to create it give an empty find")
+                continue
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(
+                replace if replace.endswith("\n") else replace + "\n", encoding="utf-8"
+            )
+            changed.append(path)
+            continue
+        if path not in editable:
+            problems.append(f"{path} is not one of the files you may edit")
+            continue
+        text = target.read_text(encoding="utf-8")
+        if not find.strip():
+            problems.append(f"{path} exists; an empty find only creates new files")
+            continue
+        span = find_span(text, find)
+        if span is None:
+            count = text.count(find)
+            problems.append(
+                f"in {path}, find matched {count} times; copy it exactly from the file "
+                "and include enough lines to be unique"
+            )
+            continue
+        actual, how = span
+        new = reindent(actual, replace) if how == "indentation ignored" else replace
+        if actual.endswith("\n") and not new.endswith("\n"):
+            new += "\n"
+        target.write_text(text.replace(actual, new, 1), encoding="utf-8")
+        if path not in changed:
+            changed.append(path)
+    return changed, problems
+
+
+def syntax_errors(root: Path, paths: list[str]) -> list[str]:
+    errors = []
+    for path in paths:
+        if not path.endswith(".py") or not (root / path).exists():
+            continue
+        try:
+            ast.parse((root / path).read_text(encoding="utf-8"), filename=path)
+        except SyntaxError as exc:
+            errors.append(f"{path} line {exc.lineno}: {exc.msg}")
+    return errors
+
+
+def _snapshot(root: Path, paths: list[str]) -> dict[str, str | None]:
+    return {
+        p: (root / p).read_text(encoding="utf-8") if (root / p).exists() else None for p in paths
+    }
+
+
+def _restore(root: Path, snapshot: dict[str, str | None]) -> None:
+    for path, text in snapshot.items():
+        if text is None:
+            (root / path).unlink(missing_ok=True)
+        else:
+            (root / path).write_text(text, encoding="utf-8")
+
+
+@dataclass(slots=True)
+class Candidate:
+    score: int
+    state: dict[str, str | None]
+    run: TestRun
+    problems: list[str]
+    missing: list[str]
+    changed: list[str]
+    size: int = 0
+
+    @property
+    def rank(self) -> tuple[int, int]:
+        return self.score, self.size
+
+
+def diff_size(root: Path) -> int:
+    changed_paths(root)
+    total = 0
+    for line in _git(root, "diff", "--numstat", "HEAD").splitlines():
+        added, removed, _ = [*line.split("\t"), "", ""][:3]
+        total += int(added) if added.isdigit() else 0
+        total += int(removed) if removed.isdigit() else 0
+    return total
+
+
+FAIL_AT = re.compile(r"^(\S+\.py):(\d+): (?:AssertionError|assert)", re.M)
+
+
+def stale_assertions(root: Path, output: str) -> list[tuple[str, int, str, str]]:
+    found = []
+    for block in re.split(r"\n_{3,} .+ _{3,}\n", output):
+        where = FAIL_AT.search(block)
+        if not where or not is_test(where.group(1)) or not (root / where.group(1)).exists():
+            continue
+        path, number = where.group(1), int(where.group(2))
+        source = (root / path).read_text(encoding="utf-8").splitlines()
+        if not 0 < number <= len(source):
+            continue
+        line = source[number - 1]
+        for match in map(ASSERTION.match, block.splitlines()):
+            if not match:
+                continue
+            left, op, right = _literal(match.group(1)), match.group(2), _literal(match.group(3))
+            if op == "in" and isinstance(left, str) and isinstance(right, str):
+                close = difflib.get_close_matches(left.strip(), right.splitlines(), 1, 0.6)
+                old, new = left, close[0].strip() if close else None
+            elif op == "==" and match.group(3) in line:
+                old, new = right, left
+            else:
+                continue
+            if new is None or old == new:
+                continue
+            for quote in ('"', "'"):
+                literal = f"{quote}{old}{quote}" if isinstance(old, str) else repr(old)
+                if literal in line:
+                    replacement = f"{quote}{new}{quote}" if isinstance(new, str) else repr(new)
+                    found.append((path, number, literal, replacement))
+                    break
+    return found
+
+
+def apply_stale_assertions(root: Path, updates: list[tuple[str, int, str, str]]) -> list[str]:
+    changed = []
+    for path, number, old, new in updates:
+        lines = (root / path).read_text(encoding="utf-8").split("\n")
+        lines[number - 1] = lines[number - 1].replace(old, new, 1)
+        (root / path).write_text("\n".join(lines), encoding="utf-8")
+        changed.append(f"{path}:{number} {old} -> {new}")
+    return changed
+
+
+def _in_head(root: Path, path: str) -> bool:
+    return (
+        subprocess.run(
+            ["git", "-C", str(root), "cat-file", "-e", f"HEAD:{path}"],
+            capture_output=True,
+            check=False,
+        ).returncode
+        == 0
+    )
+
+
+def working_state(root: Path) -> dict[str, str | None]:
+    return _snapshot(root, changed_paths(root))
+
+
+def set_state(root: Path, state: dict[str, str | None]) -> None:
+    for path in changed_paths(root):
+        if path in state:
+            continue
+        if _in_head(root, path):
+            _git(root, "checkout", "HEAD", "--", path)
+        else:
+            (root / path).unlink(missing_ok=True)
+            _git(root, "rm", "--cached", "-q", "--ignore-unmatch", path)
+    _restore(root, state)
+
+
+def _head_text(root: Path, path: str) -> str | None:
+    if not _in_head(root, path):
+        return None
+    return subprocess.run(
+        ["git", "-C", str(root), "show", f"HEAD:{path}"],
+        capture_output=True,
+        text=True,
+        check=False,
+    ).stdout
+
+
+def _node_key(node: ast.stmt) -> str | None:
+    if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef):
+        return node.name
+    if isinstance(node, ast.Assign) and isinstance(node.targets[0], ast.Name):
+        return node.targets[0].id
+    if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+        return node.target.id
+    return None
+
+
+def _span(node: ast.stmt) -> tuple[int, int]:
+    decorators = getattr(node, "decorator_list", [])
+    return min([node.lineno] + [d.lineno for d in decorators]), node.end_lineno or node.lineno
+
+
+def keep_unchanged_definitions(original: str, updated: str) -> str:
+    try:
+        before, after = ast.parse(original), ast.parse(updated)
+    except SyntaxError:
+        return updated
+    if ast.dump(before) == ast.dump(after):
+        return original
+    old_lines, new_lines = original.splitlines(), updated.splitlines()
+    replacements = []
+
+    def pair(old_body: list[ast.stmt], new_body: list[ast.stmt]) -> None:
+        old_by_key = {k: n for n in old_body if (k := _node_key(n))}
+        for node in new_body:
+            key = _node_key(node)
+            old = old_by_key.get(key) if key else None
+            if old is None:
+                continue
+            if ast.dump(old) == ast.dump(node):
+                start, end = _span(old)
+                replacements.append((_span(node), old_lines[start - 1 : end]))
+            elif isinstance(node, ast.ClassDef) and isinstance(old, ast.ClassDef):
+                pair(old.body, node.body)
+
+    pair(before.body, after.body)
+    for (start, end), text in sorted(replacements, key=lambda r: -r[0][0]):
+        new_lines[start - 1 : end] = text
+    merged = "\n".join(new_lines) + ("\n" if updated.endswith("\n") else "")
+    try:
+        return merged if ast.dump(ast.parse(merged)) == ast.dump(after) else updated
+    except SyntaxError:
+        return updated
+
+
+def drop_noise(root: Path, changed: list[str], start: dict[str, str | None]) -> list[str]:
+    kept = []
+    for path in changed:
+        target = root / path
+        original = start[path] if path in start else _head_text(root, path)
+        if original is None or not path.endswith(".py") or not target.exists():
+            kept.append(path)
+            continue
+        merged = keep_unchanged_definitions(original, target.read_text(encoding="utf-8"))
+        target.write_text(merged, encoding="utf-8")
+        if merged != original:
+            kept.append(path)
+    return kept
+
+
+def named_definitions(root: Path, instruction: str) -> list[tuple[str, str]]:
+    names = set(identifiers(instruction))
+    found = []
+    for word in sorted(names):
+        for path, _, text in _grep_word(root, word):
+            if path.endswith(".py") and not is_test(path) and _defines(text, word):
+                found.append((path, word))
+    return list(dict.fromkeys(found))
+
+
+def _segment(text: str | None, name: str) -> str | None:
+    if text is None:
+        return None
+    try:
+        tree = ast.parse(text)
+    except SyntaxError:
+        return None
+    for node in ast.walk(tree):
+        if isinstance(node, ast.stmt) and _node_key(node) == name:
+            return ast.dump(node)
+    return None
+
+
+def untouched(root: Path, named: list[tuple[str, str]]) -> list[str]:
+    left = []
+    for path, name in named:
+        now = (root / path).read_text(encoding="utf-8") if (root / path).exists() else None
+        if _segment(now, name) is not None and _segment(now, name) == _segment(
+            _head_text(root, path), name
+        ):
+            left.append(name)
+    return left
+
+
+EXAMPLE = re.compile(
+    r"`?([A-Za-z_]\w*)\(([^()]*)\)`?\s+(?:returns|gives|is)\s+(\S+?)[,;.]?\s+"
+    r"(?:but|while|when)\s+(?:it\s+)?should\s+(?:be|return|give)\s+([^\s,;]+?)[.,;]?(?:\s|$)",
+    re.I,
+)
+
+
+def example_test(root: Path, instruction: str) -> Path | None:
+    cases = []
+    for match in EXAMPLE.finditer(instruction):
+        name, args, expected = match.group(1), match.group(2), match.group(4)
+        try:
+            ast.parse(f"{name}({args}) == {expected}", mode="eval")
+        except SyntaxError:
+            continue
+        module = next(
+            (
+                p
+                for p, _, text in _grep_word(root, name)
+                if p.endswith(".py") and not is_test(p) and _defines(text, name)
+            ),
+            None,
+        )
+        if module is None:
+            continue
+        dotted = module.removesuffix(".py").removeprefix("src/").replace("/", ".")
+        cases.append(
+            f"from {dotted} import {name}\n\n\n"
+            f"def test_example_{len(cases)}():\n    assert {name}({args}) == {expected}\n"
+        )
+    if not cases:
+        return None
+    folder = home_for(root) / "examples"
+    folder.mkdir(parents=True, exist_ok=True)
+    target = folder / "test_task_examples.py"
+    target.write_text("\n\n".join(cases), encoding="utf-8")
+    return target
+
+
+def changed_paths(root: Path) -> list[str]:
+    _git(root, "add", "-N", ".")
+    return [p for p in _git(root, "diff", "--name-only").splitlines() if p]
+
+
+def _undefined(root: Path, names: list[str]) -> list[str]:
+    return [n for n in names if not any(_defines(text, n) for _, _, text in _grep_word(root, n))]
+
+
+async def _already_done(decider: Any, instruction: str, root: Path, located: Located) -> bool:
+    if decider is None or not getattr(decider, "available", False) or located.new_names:
+        return False
+    context = (f"Task: {instruction}\n\n" + "\n".join(_show(root, p) for p in located.editable))[
+        -6000:
+    ]
+    choice = Choice(
+        "state",
+        ("already_done", "needs_change"),
+        "Does the code shown already do exactly what the task asks?",
+    )
+    verdicts = await decide_async(decider, context, [choice])
+    verdict = verdicts.get("state")
+    return bool(verdict and verdict.choice == "already_done" and verdict.margin >= 0.5)
+
+
+def symbol_schema(targets: list[str]) -> dict[str, Any]:
+    return {
+        "type": "object",
+        "properties": {
+            "changes": {
+                "type": "array",
+                "maxItems": 8,
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "target": {"type": "string", "enum": targets},
+                        "code": {"type": "string"},
+                    },
+                    "required": ["target", "code"],
+                    "additionalProperties": False,
+                },
+            },
+        },
+        "required": ["changes"],
+        "additionalProperties": False,
+    }
+
+
+async def _ask(
+    router: Any, system: str, prompt: str, schema: dict[str, Any], key: str, temperature: float
+) -> list[dict[str, Any]]:
+    response = await router.chat(
+        [LLMMessage.system(system), LLMMessage.user(prompt)],
+        options=GenerationOptions(
+            temperature=temperature,
+            max_tokens=3000,
+            response_format={"type": "json_schema", "json_schema": {"name": key, "schema": schema}},
+        ),
+        purpose="coding:edit",
+    )
+    payload = json.loads(response.content or "{}")
+    return [e for e in payload.get(key, []) if isinstance(e, dict)]
+
+
+def _finish(report: Report, root: Path, run: TestRun, outcome: str, reason: str) -> Report:
+    report.outcome, report.reason = outcome, reason
+    report.files = changed_paths(root)
+    report.failing_after = run.failing
+    return report
+
+
+async def run_procedure(
+    router: Any,
+    root: Path,
+    instruction: str,
+    *,
+    test_command: str = "",
+    source_root: Path | None = None,
+    decider: Any = None,
+    max_rounds: int = MAX_ROUNDS,
+    listener: Callable[[dict[str, Any]], None] | None = None,
+) -> Report:
+    """Carry one coding task through the procedure inside a worktree."""
+    root = Path(root)
+    report = Report(listener=listener)
+    python = python_for(root, source_root)
+    command = test_command or detect_test_command(root)
+    report.test_command = command
+    example = example_test(root, instruction) if "pytest" in command else None
+    if example is not None:
+        command = f"{command} {example}"
+
+    started = time.time()
+    baseline = (
+        await asyncio.to_thread(run_suite, root, command, python)
+        if command
+        else TestRun(None, [], "", "")
+    )
+    report.failing_before = baseline.failing
+    report.stage("reproduce", started, failing=len(baseline.failing), passed=baseline.passed)
+
+    rename = RENAME.search(instruction)
+    removal = REMOVE.search(instruction) if not rename else None
+    if (
+        removal
+        and not re.search(r"[_A-Z]", removal.group(1)[1:])
+        and not re.search(r"\b(?:function|method|class|helper|constant)\b", removal.group(0), re.I)
+    ):
+        removal = None
+    if rename:
+        started = time.time()
+        report.method = "rename"
+        old, new = rename.group(1), rename.group(2)
+        changed = rename_everywhere(root, old, new)
+        run = await asyncio.to_thread(run_suite, root, command, python) if command else baseline
+        report.stage("rename", started, files=changed)
+        if not changed:
+            return _finish(
+                report, root, run, "blocked", f"nothing in the repository mentions {old}"
+            )
+        if run.passed is not False:
+            return _finish(
+                report, root, run, "done", f"renamed {old} to {new} in {len(changed)} files"
+            )
+        baseline = run
+    elif removal and _grep_word(root, removal.group(1)):
+        started = time.time()
+        report.method = "remove"
+        name = removal.group(1)
+        changed, problem = remove_definition(root, name, bool(WITH_TESTS.search(instruction)))
+        run = await asyncio.to_thread(run_suite, root, command, python) if command else baseline
+        report.stage("remove", started, files=changed, problem=problem)
+        if changed and not problem and run.passed is not False:
+            return _finish(report, root, run, "done", f"removed {name}")
+        if not changed:
+            report.method = "edit"
+        else:
+            baseline = run
+
+    started = time.time()
+    located = await asyncio.to_thread(locate, root, instruction, baseline)
+    report.method = report.method or "edit"
+    report.stage(
+        "locate",
+        started,
+        editable=located.editable,
+        reasons=located.reasons,
+        new_names=located.new_names,
+    )
+    if not located.editable and not located.new_names:
+        return _finish(
+            report,
+            root,
+            baseline,
+            "blocked",
+            "could not find the code this task is about; name a file, function or error",
+        )
+
+    if not baseline.failing and report.method == "edit":
+        started = time.time()
+        done = await _already_done(decider, instruction, root, located)
+        report.stage("already_done", started, verdict=done)
+        if done:
+            return _finish(report, root, baseline, "already_done", "the code already does this")
+
+    named = await asyncio.to_thread(named_definitions, root, instruction)
+    protected = {t.partition("::")[0] for t in report.failing_before}
+    editable = list(located.editable)
+    current = working_state(root)
+    run, feedback = baseline, []
+    best: Candidate | None = None
+    for round_number in range(1, max_rounds + 1):
+        report.rounds = round_number
+        prompt = _prompt(root, instruction, located, editable, run, feedback, round_number)
+        tried: list[Candidate] = []
+        problems_seen: list[str] = []
+        no_change = 0
+        for sample, (form, temperature) in enumerate(SAMPLES):
+            started = time.time()
+            targets = symbol_targets(root, [p for p in editable if p not in protected])
+            if form == "symbol" and not targets:
+                continue
+            try:
+                if form == "symbol":
+                    listing = prompt + "\nTargets:\n" + "\n".join(targets)
+                    edits = await _ask(
+                        router,
+                        SYMBOL_SYSTEM,
+                        listing,
+                        symbol_schema(targets),
+                        "changes",
+                        temperature,
+                    )
+                else:
+                    edits = await _ask(router, SYSTEM, prompt, EDIT_SCHEMA, "edits", temperature)
+            except (ModelError, ValueError) as exc:
+                report.stage(
+                    "edit", started, round=round_number, sample=sample, error=str(exc)[:200]
+                )
+                problems_seen.append(
+                    "the reply was not valid JSON; reply with the JSON object only"
+                )
+                continue
+            if form == "symbol":
+                changed, problems = apply_symbol_changes(root, edits)
+            else:
+                changed, problems = apply_model_edits(root, edits, editable, protected)
+            broken = syntax_errors(root, changed)
+            if not broken:
+                changed = drop_noise(root, changed, current)
+                if not changed and not problems:
+                    no_change += 1
+            if broken or not changed:
+                problems += [f"syntax error, edit undone: {b}" for b in broken]
+                problems_seen += problems or ["no edit was made; the task needs a change"]
+                report.stage(
+                    "edit",
+                    started,
+                    round=round_number,
+                    sample=sample,
+                    edits=len(edits),
+                    problems=problems,
+                )
+                set_state(root, current)
+                continue
+            trial = (
+                await asyncio.to_thread(run_suite, root, command, python)
+                if command
+                else TestRun(True, [], "", "")
+            )
+            missing = _undefined(root, located.new_names)
+            left = untouched(root, named)
+            score = (
+                len(trial.failing) + len(missing) + len(left) + (50 if trial.passed is None else 0)
+            )
+            report.stage(
+                "check",
+                started,
+                round=round_number,
+                sample=sample,
+                edits=len(edits),
+                changed=changed,
+                failing=len(trial.failing),
+                passed=trial.passed,
+                problems=problems,
+                undefined=missing,
+                untouched=left,
+            )
+            if left:
+                problems = [
+                    *problems,
+                    "the task names " + ", ".join(left) + " but the change leaves it as it was",
+                ]
+            if trial.passed is not False and not missing and not left:
+                return _finish(
+                    report,
+                    root,
+                    trial,
+                    "done",
+                    "tests pass" if command else "change made, no tests found",
+                )
+            tried.append(
+                Candidate(
+                    score, working_state(root), trial, problems, missing, changed, diff_size(root)
+                )
+            )
+            set_state(root, current)
+        if not tried:
+            if (
+                round_number == 1
+                and no_change == len(SAMPLES)
+                and baseline.passed
+                and not located.new_names
+            ):
+                return _finish(
+                    report,
+                    root,
+                    baseline,
+                    "already_done",
+                    "every attempt left the behaviour as it was, and the tests pass",
+                )
+            feedback = list(dict.fromkeys(problems_seen))
+            continue
+        chosen = min(tried, key=lambda c: c.rank)
+        if best is None or chosen.rank < best.rank:
+            best = chosen
+        if not report.failing_before and any(not is_test(p) for p in chosen.changed):
+            set_state(root, chosen.state)
+            updates = stale_assertions(root, chosen.run.output)
+            if updates:
+                started = time.time()
+                notes = apply_stale_assertions(root, updates)
+                trial = await asyncio.to_thread(run_suite, root, command, python)
+                missing = _undefined(root, located.new_names)
+                report.stage(
+                    "update_assertions",
+                    started,
+                    updates=notes,
+                    failing=len(trial.failing),
+                    passed=trial.passed,
+                )
+                if trial.passed is not False and not missing:
+                    return _finish(
+                        report,
+                        root,
+                        trial,
+                        "done",
+                        "tests pass after updating assertions of the old behaviour: "
+                        + "; ".join(notes),
+                    )
+            set_state(root, current)
+        base = chosen if chosen.rank <= best.rank else best
+        current = base.state
+        set_state(root, current)
+        run = base.run
+        feedback = list(base.problems)
+        if base.missing:
+            feedback.append(
+                "the task names " + ", ".join(base.missing) + " but nothing defines it yet"
+            )
+        for test_id in run.failing:
+            test_path = test_id.partition("::")[0]
+            if (
+                not report.failing_before
+                and test_path not in editable
+                and test_path not in protected
+            ):
+                editable.append(test_path)
+                feedback.append(
+                    f"{test_path} was passing before; if it asserts the old behaviour "
+                    "the task changes, update the assertion, otherwise fix the code"
+                )
+        for path in base.changed:
+            if path not in editable and (root / path).exists():
+                editable.append(path)
+    if best is not None:
+        set_state(root, best.state)
+        run = best.run
+        if run.passed and not best.missing:
+            names = ", ".join(n for p in best.problems for n in [p] if "leaves it" in p)
+            return _finish(report, root, run, "done", f"tests pass; check this: {names}")
+    return _finish(
+        report,
+        root,
+        run,
+        "blocked",
+        f"tests still fail after {report.rounds} rounds" if command else "no change could be made",
+    )
+
+
+__all__ = [
+    "Located",
+    "Report",
+    "TestRun",
+    "apply_model_edits",
+    "describe_stage",
+    "detect_test_command",
+    "expectation_gaps",
+    "failure_excerpt",
+    "is_test",
+    "locate",
+    "remove_definition",
+    "rename_everywhere",
+    "run_procedure",
+    "run_suite",
+]

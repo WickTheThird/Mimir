@@ -17,6 +17,7 @@ from mimir.safety.risk import RiskClass
 from mimir.tools.base import Capability, ToolContext, ToolError, ToolResult, tool
 from mimir.tools.repo import _target_repos
 from mimir.worktree import WorktreeError, WorktreeManager, resolve_inside
+from mimir.worktree.manager import home_for
 
 log = get_logger(__name__)
 
@@ -67,6 +68,21 @@ def _verify(ctx: ToolContext, root: Path, relative: str, *, updated: str,
 
 
 _LINE_PREFIX = re.compile(r"^\s*\d+\s{2}", re.MULTILINE)
+
+
+def scrubbed_env(root: Path) -> dict[str, str]:
+    """The environment minus credentials, with HOME outside the worktree."""
+    env = {
+        key: value
+        for key, value in os.environ.items()
+        if key not in _CREDENTIAL_VARS
+        and not any(marker in key.upper() for marker in _CREDENTIAL_MARKERS)
+    }
+    home = home_for(root)
+    home.mkdir(parents=True, exist_ok=True)
+    env["HOME"] = str(home)
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    return env
 
 
 def strip_line_numbers(text: str) -> str:
@@ -124,7 +140,7 @@ def _resolve_interpreter(command: str, repo_root: Path) -> str:
     return command
 
 
-def _reindent(actual: str, replacement: str) -> str:
+def reindent(actual: str, replacement: str) -> str:
     """Shift the replacement to the indentation the file actually uses."""
     def leading(text: str) -> str:
         for line in text.splitlines():
@@ -520,7 +536,7 @@ async def edit_worktree_file(args: EditInput, ctx: ToolContext) -> ToolResult:
         new_text = args.new_string
         if how == "indentation ignored":
             # Re-indent the replacement to the indentation actually in the
-            new_text = _reindent(actual, args.new_string)
+            new_text = reindent(actual, args.new_string)
 
         updated = original.replace(actual, new_text, 1)
         if len(updated.encode()) > MAX_BYTES:
@@ -739,14 +755,7 @@ async def run_worktree_tests(args: TestInput, ctx: ToolContext) -> ToolResult:
         except WorktreeError as exc:
             raise _wrap(exc) from exc
         # Scrubbed, not stripped.
-        env = {
-            key: value
-            for key, value in os.environ.items()
-            if key not in _CREDENTIAL_VARS
-            and not any(marker in key.upper() for marker in _CREDENTIAL_MARKERS)
-        }
-        env["HOME"] = str(wt.root)
-        env["PYTHONDONTWRITEBYTECODE"] = "1"
+        env = scrubbed_env(wt.root)
         command = _resolve_interpreter(args.command, root)
         if args.select_affected:
             from mimir.tools.repomap import affected_tests

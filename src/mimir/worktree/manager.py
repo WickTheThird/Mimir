@@ -27,6 +27,11 @@ def slugify(name: str) -> str:
     return (out or "task")[:48]
 
 
+def home_for(root: Path) -> Path:
+    """Where processes run for a worktree keep their home, beside it and never inside it."""
+    return Path(root).resolve().parent / f".home-{Path(root).name}"
+
+
 def resolve_inside(root: Path, relative: str) -> Path:
     """Resolve ``relative`` under ``root``, refusing anything that escapes."""
     root = Path(root).resolve()
@@ -157,6 +162,7 @@ class WorktreeManager:
         except WorktreeError:
             shutil.rmtree(root, ignore_errors=True)
             _git(repo, "worktree", "prune")
+        shutil.rmtree(home_for(root), ignore_errors=True)
         if branch.startswith(BRANCH_PREFIX):
             # A branch that will not delete is not a reason to fail the
             with contextlib.suppress(WorktreeError):

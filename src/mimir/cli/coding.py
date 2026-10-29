@@ -12,11 +12,16 @@ from typing import Any
 from rich.columns import Columns
 from rich.console import Console, Group
 from rich.live import Live
+from rich.markdown import Markdown
 from rich.panel import Panel
+from rich.syntax import Syntax
 from rich.text import Text
 
 from mimir.agent.events import AgentEvent, AgentEventType, TimelineEntry
 from mimir.agent.loop import format_arguments
+from mimir.agent.procedure import describe_stage, run_procedure
+from mimir.api.change import decider_for, diff_of, is_change_request
+from mimir.llm.base import LLMMessage
 from mimir.logging import get_logger
 from mimir.tools.base import ToolResult
 
@@ -34,6 +39,9 @@ _STYLES = {
     "write_worktree_file": _WRITE,
     "run_worktree_tests": _RUN,
 }
+
+
+_STAGE_STYLES = {"check": _RUN, "rename": _WRITE, "remove": _WRITE, "edit": "yellow"}
 
 
 def _tool_style(tool: str) -> str:
@@ -324,6 +332,9 @@ class AgentView:
 
     async def turn(self, instruction: str) -> None:
         """Run one instruction, rendering as it goes."""
+        if self.root is not None and is_change_request(instruction):
+            await self._procedure(instruction)
+            return
         console = self.console
         console.print()
         side = self.panel and console.width >= MIN_WIDTH_FOR_PANEL
@@ -332,6 +343,32 @@ class AgentView:
         else:
             await self._turn_inline(instruction)
         self._summarise()
+
+    async def _procedure(self, instruction: str) -> None:
+        """A change request: the fixed procedure, each step printed as it lands."""
+        console = self.console
+        console.print()
+
+        def show(entry: dict[str, Any]) -> None:
+            style = _STAGE_STYLES.get(str(entry.get("stage")), _READ)
+            console.print(Text(f"{MARK} {describe_stage(entry)}", style=style))
+
+        report = await run_procedure(
+            self.agent.router, self.root, instruction, source_root=self.source_root,
+            decider=decider_for(self.agent), listener=show,
+        )
+        diff = await asyncio.to_thread(diff_of, self.root)
+        console.print()
+        console.print(Markdown(report.markdown()))
+        if diff.strip():
+            console.print(
+                Syntax(diff[:12000], "diff", theme="ansi_dark", background_color="default")
+            )
+            console.print(Text(f"{INDENT}/diff to review", style="dim"))
+        console.print()
+        self.agent.messages.append(LLMMessage.user(instruction))
+        summary = report.markdown() + (f"\n\n{diff[:4000]}" if diff else "")
+        self.agent.messages.append(LLMMessage.assistant(summary))
 
     async def _consume(self, instruction: str, surface, stream, on_change) -> None:
         """The event loop both layouts share, so they cannot drift apart."""

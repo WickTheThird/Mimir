@@ -18,6 +18,7 @@ from mimir import __version__
 from mimir.cli import render
 from mimir.cli.approvals import attach_cli_approvals
 from mimir.config import get_settings, reset_settings_cache
+from mimir.eval import tasks as coding_tasks
 from mimir.graph.runner import EventType, InvestigationRunner, RunEvent
 from mimir.logging import configure_logging
 from mimir.models.state import EnvironmentContext, InvestigationState
@@ -322,6 +323,46 @@ def calibrate(
     report = _calibrate(samples_from(results, sessions))
     console.print(f"[dim]{len(results)} scored cases across {len(run_ids)} run(s)[/dim]")
     console.print(render(report))
+
+
+@app.command()
+def bench(
+    mode: str = typer.Option("procedure", "--mode", help="procedure or loop."),
+    only: str = typer.Option("", "--only", help="Comma-separated task ids."),
+    model: str = typer.Option("", "--model", help="Run every role on this model."),
+    context: int = typer.Option(0, "--context", help="Context window to assume."),
+    out: Path | None = typer.Option(None, "--out", help="Write results as JSON here."),
+) -> None:
+    """Run the agentic coding tasks and grade them with hidden tests."""
+    settings = get_settings()
+    for profile in settings.models.profiles.values():
+        if profile.alias == "embed":
+            continue
+        if model:
+            profile.model = model
+        if context:
+            profile.context_window = context
+    runner = _build_runner(quiet=True)
+    wanted = {i.strip() for i in only.split(",") if i.strip()}
+    selected = [t for t in coding_tasks.load_tasks() if not wanted or t.id in wanted]
+    used = model or settings.models.profiles[settings.models.routing.default].model
+    base = settings.home / "bench"
+    base.mkdir(parents=True, exist_ok=True)
+    results: list[Any] = []
+
+    async def go() -> None:
+        for task in selected:
+            result = await coding_tasks.run_task(task, runner, base, mode)
+            results.append(result)
+            mark = "[green]pass[/green]" if result.passed else "[red]FAIL[/red]"
+            console.print(f"{mark} {task.id} {result.duration_s}s {'; '.join(result.failures)}")
+            if out:
+                out.write_text(coding_tasks.to_json(results, used, mode), encoding="utf-8")
+
+    _run(go())
+    summary = coding_tasks.summarise(results, used, mode)
+    console.print(f"{summary['passed']}/{summary['total']} passed, pair consistency "
+                  f"{summary['pair_consistency']}, {summary['elapsed_s']}s on {used} ({mode})")
 
 
 @app.command()

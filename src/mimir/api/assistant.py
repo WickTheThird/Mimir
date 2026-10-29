@@ -2,23 +2,48 @@
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import re
 import time
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
 from typing import Any
 
+from mimir.agent.events import AgentEventType
+from mimir.agent.ops import OpsAgent
+from mimir.agent.procedure import describe_stage
+from mimir.api.agent_mode import CLUSTER_TOOLS, pick_repo, repo_words, search_phrase
+from mimir.api.agent_mode import _overview as overview
+from mimir.api.change import Change, change_markdown, is_change_request, make_change
+from mimir.decide import Choice, build_decider, decide_async
+from mimir.decide.local import LocalDecider
+from mimir.llm.base import GenerationOptions, LLMMessage, ModelError
 from mimir.logging import get_logger
+from mimir.mcp.server import search_code_impl
+from mimir.tools.repo import get_repository_directory
+from mimir.tools.trace import (
+    answer_markdown,
+    code_tokens,
+    gap_markdown,
+    gap_verdict,
+    plan_change,
+    plan_markdown,
+    repo_shape,
+    shape_markdown,
+)
+from mimir.verify.grounding import check as grounding
 
 log = get_logger(__name__)
 
-INTENTS: tuple[str, ...] = ("locate", "trace", "explain", "gap", "scope", "live", "draft", "revise", "chat")
+INTENTS: tuple[str, ...] = ("locate", "trace", "explain", "gap", "scope", "change", "live", "draft", "revise", "chat")
 INTENT_HELP = {
     "locate": "where something is in the code",
     "trace": "how a feature flows end to end",
     "explain": "what some code or behaviour does, or why",
     "gap": "whether we support or implement something",
     "scope": "what it would take to build or change something",
+    "change": "make a change to the code: fix a bug, add, rename or remove something",
     "live": "what is running or failing in the clusters right now",
     "draft": "write a reply or message for someone",
     "revise": "change, shorten, or double-check the previous answer",
@@ -28,7 +53,7 @@ INTENT_HELP = {
 
 @dataclass
 class Part:
-    kind: str  # "progress" or "answer"
+    kind: str
     text: str
 
 
@@ -47,9 +72,9 @@ class Turn:
     plan: str = ""
     cited: list[str] = field(default_factory=list)
     steps: int = 0
+    change: Change | None = None
 
 
-# --- 1. what kind of question ------------------------------------------------
 
 _R = lambda p: re.compile(p, re.I)  # noqa: E731
 RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
@@ -75,7 +100,7 @@ def rule_intent(question: str, has_history: bool, *, regions: tuple[str, ...] = 
     q = question.strip()
     scopes = "|".join(re.escape(r) for r in (*regions, "prod", "production", "dev", "staging"))
     if re.search(rf"\b(on|in) ({scopes})\b", q, re.I):
-        return "live"  # a configured region or environment is a place things run
+        return "live"
     if re.fullmatch(r"(thanks|thank you|thx|cool|great|nice|perfect|ok|okay)[\s!.]*", q, re.I):
         return "chat"
     if re.match(r"^(hi|hey|hello|yo|good (morning|afternoon|evening))\b[\s,!.]*(there)?[\s,!.]*(how are you|how's it going|what's up)?[\s?!.]*$", q, re.I):
@@ -84,12 +109,14 @@ def rule_intent(question: str, has_history: bool, *, regions: tuple[str, ...] = 
         return "revise"
     if re.search(r"\bwhat (exactly )?is there (for (us|me) )?to ?do\b", q, re.I):
         return "scope"
+    if is_change_request(q) and not RULES[1][1].search(q):
+        return "change"
     for intent, rx in RULES:
         if rx.search(q):
             if intent == "gap" and re.search(r"\bwhere\b", q, re.I):
-                continue  # "where is X implemented" assumes it is; that is locate or trace
+                continue
             return intent
-    # An identifier says where to look, not what is being asked; only a where-word makes it locate.
+  
     if LOCATE.search(q):
         return "locate"
     return None
@@ -102,9 +129,6 @@ async def classify(turn: Turn, runner: Any) -> None:
     if hit:
         turn.intent, turn.intent_source = hit, "rule"
         return
-    from mimir.decide import Choice, build_decider, decide_async
-    from mimir.decide.local import LocalDecider
-
     decider = build_decider(runner.settings, router=runner.router)
     if not getattr(decider, "available", False):
         decider = LocalDecider(runner.router)
@@ -117,7 +141,6 @@ async def classify(turn: Turn, runner: Any) -> None:
         turn.intent, turn.intent_source = v.choice, getattr(decider, "name", "decider")
 
 
-# --- 2-3. plan and gather -----------------------------------------------------
 
 async def _tool(runner: Any, name: str, args: dict[str, Any]) -> Any:
     spec = runner.registry.get(name)
@@ -125,9 +148,6 @@ async def _tool(runner: Any, name: str, args: dict[str, Any]) -> Any:
 
 
 async def gather(turn: Turn, runner: Any, settings: Any) -> AsyncIterator[Part]:
-    from mimir.api.agent_mode import pick_repo, repo_words, search_phrase
-    from mimir.tools.trace import answer_markdown, code_tokens
-
     turn.repo = pick_repo(turn.question, runner)
     turn.tokens = code_tokens(turn.question)
     phrase = search_phrase(turn.question, exclude=repo_words(turn.repo, runner))
@@ -148,9 +168,6 @@ async def gather(turn: Turn, runner: Any, settings: Any) -> AsyncIterator[Part]:
             turn.evidence.append(answer_markdown(res.data))
             return
     if turn.intent in ("gap", "scope") and _gap_names(turn):
-        from mimir.tools.repo import get_repository_directory
-        from mimir.tools.trace import gap_markdown, gap_verdict
-
         names = _gap_names(turn)[:6]
         yield Part("progress", "Checking whether " + ", ".join(f"`{n}`" for n in names) + " exist in production code")
         try:
@@ -165,8 +182,6 @@ async def gather(turn: Turn, runner: Any, settings: Any) -> AsyncIterator[Part]:
         names = [phrase]
         for name in [n for n in names if n][:6]:
             yield Part("progress", f"Searching the code for `{name}`")
-            from mimir.mcp.server import search_code_impl
-
             found = await search_code_impl(name, turn.repo, limit=20)
             turn.steps += 1
             hits = found.get("matches", [])[:12]
@@ -176,7 +191,7 @@ async def gather(turn: Turn, runner: Any, settings: Any) -> AsyncIterator[Part]:
             else:
                 turn.evidence.append(f"`{name}`: no match in the repository code (searched: {', '.join(found.get('tried', [])[:4])}).")
     if turn.intent == "scope" and phrase:
-        # Follow the patterns the repository already uses for the same subject.
+      
         yield Part("progress", f"Reading how `{phrase}` is wired today")
         res = await _tool(runner, "trace_feature", {"feature": phrase, "repo": turn.repo})
         turn.steps += 1
@@ -184,18 +199,12 @@ async def gather(turn: Turn, runner: Any, settings: Any) -> AsyncIterator[Part]:
             turn.evidence.append("Existing implementation of the same subject:\n" + answer_markdown(res.data))
             action = _action(phrase, res.data)
             if action:
-                from mimir.tools.repo import get_repository_directory
-                from mimir.tools.trace import plan_change, plan_markdown, repo_shape
-
                 yield Part("progress", f"Planning `{action}` by mirroring what exists")
                 root = get_repository_directory(runner.settings).resolve(turn.repo).root
                 plan = plan_change(root, res.data, action, repo_shape(root, phrase.split()))
                 if plan["steps"]:
                     turn.plan = plan_markdown(plan)
     if turn.intent == "scope":
-        from mimir.tools.repo import get_repository_directory
-        from mimir.tools.trace import repo_shape, shape_markdown
-
         yield Part("progress", "Reading how this repository is laid out")
         try:
             root = get_repository_directory(runner.settings).resolve(turn.repo).root
@@ -214,6 +223,21 @@ async def gather(turn: Turn, runner: Any, settings: Any) -> AsyncIterator[Part]:
     if turn.intent == "live":
         async for part in _live(turn, runner, settings):
             yield part
+    if turn.intent == "change":
+        async for part in _change(turn, runner):
+            yield part
+
+
+async def _change(turn: Turn, runner: Any) -> AsyncIterator[Part]:
+    """A change request: the procedure in a fresh worktree, its steps as progress."""
+    yield Part("progress", "Making the change in a separate worktree")
+    queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+    work = asyncio.create_task(make_change(runner, turn.repo, turn.question, queue.put_nowait))
+    while not (work.done() and queue.empty()):
+        with contextlib.suppress(TimeoutError):
+            yield Part("progress", describe_stage(await asyncio.wait_for(queue.get(), 0.5)))
+    turn.change = work.result()
+    turn.steps += len(turn.change.report.stages)
 
 
 def _action(phrase: str, trace_data: dict[str, Any]) -> str | None:
@@ -228,8 +252,6 @@ def _action(phrase: str, trace_data: dict[str, Any]) -> str | None:
 
 def _gap_names(turn: Turn) -> list[str]:
     """What to look for: identifiers and API-shaped words the operator typed; the phrase only if none."""
-    from mimir.api.agent_mode import search_phrase
-
     api = re.findall(r"\b[a-z]+(?:_[a-z]+){1,}\b", turn.question)
     named = list(dict.fromkeys([*turn.tokens, *api]))
     if named:
@@ -240,10 +262,6 @@ def _gap_names(turn: Turn) -> list[str]:
 
 async def _live(turn: Turn, runner: Any, settings: Any) -> AsyncIterator[Part]:
     """Cluster questions: the read-only ops loop, its trail as progress, its result as evidence."""
-    from mimir.agent.events import AgentEventType
-    from mimir.agent.ops import OpsAgent
-    from mimir.api.agent_mode import CLUSTER_TOOLS
-
     agent = OpsAgent(
         router=runner.router, registry=runner.registry, tool_context=runner.tool_context(None),
         settings=settings, environment=None,
@@ -271,7 +289,6 @@ def _label(tool: str) -> str:
     return _LABELS.get(tool, tool.replace("_", " ").capitalize())
 
 
-# --- 4-5. answer and check ----------------------------------------------------
 
 SYSTEM = """\
 You are MIMIR, a senior engineer's assistant for the operator's own services. Answer the
@@ -322,8 +339,6 @@ def _no_code(text: str, question: str) -> str:
 
 
 async def answer(turn: Turn, runner: Any, *, brief: bool = False) -> str:
-    from mimir.llm.base import GenerationOptions, LLMMessage, ModelError
-
     msgs = [LLMMessage.system(SYSTEM)]
     for role, text in turn.history:
         msgs.append(LLMMessage.user(text) if role == "user" else LLMMessage.assistant(text))
@@ -345,8 +360,6 @@ def check(turn: Turn, text: str) -> str:
     """Name anything the answer cites that the evidence never showed."""
     if turn.intent in ("draft", "revise", "chat") or not turn.evidence:
         return text
-    from mimir.verify.grounding import check as grounding
-
     seen = "\n".join(turn.evidence) + "\n" + "\n".join(t for _, t in turn.history)
     g = grounding(text, seen, asked=turn.question)
     if g.ok:
@@ -365,7 +378,7 @@ async def respond(messages: list[Any], runner: Any, settings: Any) -> AsyncItera
                 intent = part.text
             answered = answered or part.kind == "answer"
             yield part
-    except Exception as exc:  # noqa: BLE001 - the client must get an answer, not a dropped stream
+    except Exception as exc:  # noqa: BLE001
         log.exception("assistant_failed")
         yield Part("answer", f"MIMIR hit an error answering this: {type(exc).__name__}: {exc}")
         answered = True
@@ -384,16 +397,19 @@ async def _respond(messages: list[Any], runner: Any, settings: Any) -> AsyncIter
     turn = Turn(question=question, history=history)
     try:
         await classify(turn, runner)
-    except Exception as exc:  # noqa: BLE001 - an unreachable decider means "chat", not an error
+    except Exception as exc:  # noqa: BLE001
         log.warning("classify_failed", error=str(exc))
         turn.intent, turn.intent_source = "chat", "fallback"
     yield Part("progress", f"Understood as: {INTENT_HELP[turn.intent]}")
     try:
         async for part in gather(turn, runner, settings):
             yield part
-    except Exception as exc:  # noqa: BLE001 - an answer without evidence beats no answer
+    except Exception as exc:  # noqa: BLE001
         log.exception("assistant_gather_failed")
         turn.evidence.append(f"(gathering failed: {type(exc).__name__}: {exc})")
+    if turn.change is not None:
+        yield Part("answer", f"*Worked for {time.time() - started:.0f}s*\n\n{change_markdown(turn.change)}")
+        return
     deterministic = turn.intent in ("locate", "trace") and turn.evidence and turn.evidence[0].startswith(("**", "`"))
     if deterministic:
         yield Part("progress", "Writing a short overview")
@@ -405,8 +421,6 @@ async def _respond(messages: list[Any], runner: Any, settings: Any) -> AsyncIter
         summary = _no_code(check(turn, await answer(turn, runner, brief=True)), turn.question)
         text = summary + "\n\n" + turn.plan
     elif turn.intent == "gap" and turn.verdict:
-        from mimir.tools.trace import gap_markdown
-
         yield Part("progress", "Writing the answer")
         text = gap_markdown(turn.verdict) + "\n\n" + check(turn, await answer(turn, runner))
     else:
@@ -419,8 +433,6 @@ async def _respond(messages: list[Any], runner: Any, settings: Any) -> AsyncIter
 
 
 async def _overview(turn: Turn, runner: Any) -> str:
-    from mimir.api.agent_mode import _overview as overview
-
     return await overview(runner, turn.question, "\n\n".join(turn.evidence))
 
 
