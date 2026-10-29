@@ -198,6 +198,9 @@ async def run_task(task: Task, runner: Any, base: Path, mode: str = "procedure")
     manager = WorktreeManager(runner.settings.home)
     with contextlib.suppress(WorktreeError):
         manager.discard(manager.find(root, f"eval-{task.id}"))
+    stale = manager.path_for(root, f"eval-{task.id}")
+    if stale.exists():
+        shutil.rmtree(stale)
     worktree = manager.create(root, f"eval-{task.id}")
     view = f"{worktree.name}-worktree"
     directory.register_session(view, worktree.root, "eval worktree")
