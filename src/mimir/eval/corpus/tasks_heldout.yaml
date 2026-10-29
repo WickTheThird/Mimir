@@ -1,0 +1,208 @@
+project: booking
+test_command: "python -m pytest -q -p no:cacheprovider"
+cases:
+  - id: ho-fix-back-to-back
+    pair: overlap
+    instruction: "Back-to-back bookings are rejected: 09:00-10:00 then 10:00-11:00 in the same room raises ValueError. Fix it."
+    mutate:
+      - path: booking/times.py
+        find: "    return a_start < b_end and b_start < a_end"
+        replace: "    return a_start <= b_end and b_start <= a_end"
+    reference:
+      - path: booking/times.py
+        find: "    return a_start <= b_end and b_start <= a_end"
+        replace: "    return a_start < b_end and b_start < a_end"
+    hidden_tests:
+      tests/test_hidden_back_to_back.py: |
+        from booking.calendar import Calendar
+        from booking.models import Booking
+
+        def test_back_to_back_fits():
+            calendar = Calendar()
+            calendar.add(Booking("ann", "A", 540, 600))
+            calendar.add(Booking("bob", "A", 600, 660))
+            assert len(calendar.bookings) == 2
+
+  - id: ho-overlap-already
+    pair: overlap
+    instruction: "Bookings that only touch, one ending when the next starts, must not count as overlapping."
+    expect_max_lines_changed: 0
+
+  - id: ho-fix-format-padding
+    pair: time
+    instruction: "Bug report: format_time(65) returns '1:5' but it should be '01:05'."
+    mutate:
+      - path: booking/times.py
+        find: '    return f"{minutes // 60:02d}:{minutes % 60:02d}"'
+        replace: '    return f"{minutes // 60}:{minutes % 60}"'
+    reference:
+      - path: booking/times.py
+        find: '    return f"{minutes // 60}:{minutes % 60}"'
+        replace: '    return f"{minutes // 60:02d}:{minutes % 60:02d}"'
+    hidden_tests:
+      tests/test_hidden_format.py: |
+        from booking.times import format_time
+
+        def test_padding():
+            assert format_time(65) == "01:05"
+            assert format_time(0) == "00:00"
+            assert format_time(1085) == "18:05"
+
+  - id: ho-feature-12h
+    pair: time
+    instruction: "Add format_time_12h(minutes) to times.py: 545 is '9:05 AM', 810 is '1:30 PM', noon is '12:00 PM' and midnight is '12:00 AM'."
+    reference:
+      - path: booking/times.py
+        find: "def overlaps("
+        replace: "def format_time_12h(minutes: int) -> str:\n    hours, rest = divmod(minutes, 60)\n    suffix = \"AM\" if hours < 12 else \"PM\"\n    return f\"{(hours % 12) or 12}:{rest:02d} {suffix}\"\n\n\ndef overlaps("
+    hidden_tests:
+      tests/test_hidden_12h.py: |
+        from booking.times import format_time_12h
+
+        def test_12h():
+            assert format_time_12h(545) == "9:05 AM"
+            assert format_time_12h(810) == "1:30 PM"
+            assert format_time_12h(720) == "12:00 PM"
+            assert format_time_12h(0) == "12:00 AM"
+
+  - id: ho-fix-free-slots-length
+    pair: slots
+    instruction: "free_slots ignores its length argument: a 20 minute gap comes back when 30 minutes were asked for. Only return gaps of at least length minutes."
+    mutate:
+      - path: booking/calendar.py
+        find: "            if booking.start - cursor >= length:"
+        replace: "            if booking.start - cursor > 0:"
+      - path: booking/calendar.py
+        find: "        if closing - cursor >= length:"
+        replace: "        if closing - cursor > 0:"
+    reference:
+      - path: booking/calendar.py
+        find: "            if booking.start - cursor > 0:"
+        replace: "            if booking.start - cursor >= length:"
+      - path: booking/calendar.py
+        find: "        if closing - cursor > 0:"
+        replace: "        if closing - cursor >= length:"
+    hidden_tests:
+      tests/test_hidden_slots.py: |
+        from booking.calendar import Calendar
+        from booking.models import Booking
+
+        def test_short_gaps_are_skipped():
+            calendar = Calendar()
+            calendar.add(Booking("ann", "A", 500, 560))
+            calendar.add(Booking("bob", "A", 580, 600))
+            assert calendar.free_slots("A", 480, 1080, 30) == [(600, 1080)]
+            assert calendar.free_slots("A", 480, 1080, 20) == [(480, 500), (560, 580), (600, 1080)]
+
+  - id: ho-feature-min-booking
+    pair: slots
+    instruction: "Calendar.add should reject bookings shorter than MIN_BOOKING_MINUTES from config with ValueError."
+    reference:
+      - path: booking/calendar.py
+        find: "from booking.models import Booking\n"
+        replace: "from booking.config import MIN_BOOKING_MINUTES\nfrom booking.models import Booking\n"
+      - path: booking/calendar.py
+        find: |2
+                      raise ValueError("a booking must end after it starts")
+        replace: |2
+                      raise ValueError("a booking must end after it starts")
+                  if booking.minutes < MIN_BOOKING_MINUTES:
+                      raise ValueError(f"bookings are at least {MIN_BOOKING_MINUTES} minutes")
+    hidden_tests:
+      tests/test_hidden_min.py: |
+        import pytest
+        from booking.calendar import Calendar
+        from booking.models import Booking
+
+        def test_short_booking_rejected():
+            with pytest.raises(ValueError):
+                Calendar().add(Booking("ann", "A", 540, 560))
+
+        def test_minimum_is_allowed():
+            calendar = Calendar()
+            calendar.add(Booking("ann", "A", 540, 570))
+            assert len(calendar.bookings) == 1
+
+  - id: ho-feature-report-hours
+    pair: report
+    instruction: "The report should show booked time as hours and minutes, like 'A: 2 bookings, 4h30', instead of minutes. Thirty minutes is '0h30'."
+    reference:
+      - path: booking/report.py
+        find: '        lines.append(f"{room}: {len(bookings)} bookings, {total} min")'
+        replace: '        lines.append(f"{room}: {len(bookings)} bookings, {total // 60}h{total % 60:02d}")'
+      - path: tests/test_report.py
+        find: '    assert summary(calendar) == ["A: 2 bookings, 270 min", "B: 1 bookings, 30 min"]'
+        replace: '    assert summary(calendar) == ["A: 2 bookings, 4h30", "B: 1 bookings, 0h30"]'
+    hidden_tests:
+      tests/test_hidden_hours.py: |
+        from booking.calendar import Calendar
+        from booking.models import Booking
+        from booking.report import summary
+
+        def test_hours_and_minutes():
+            calendar = Calendar()
+            calendar.add(Booking("ann", "A", 540, 600))
+            calendar.add(Booking("bob", "A", 600, 810))
+            calendar.add(Booking("cy", "B", 540, 605))
+            lines = summary(calendar)
+            assert lines[0].endswith("4h30")
+            assert lines[1].endswith("1h05")
+
+  - id: ho-fix-report-plural
+    pair: report
+    instruction: "The report says '1 bookings'. It should say '1 booking' for one booking and 'bookings' otherwise."
+    reference:
+      - path: booking/report.py
+        find: '        lines.append(f"{room}: {len(bookings)} bookings, {total} min")'
+        replace: |2
+                  noun = "booking" if len(bookings) == 1 else "bookings"
+                  lines.append(f"{room}: {len(bookings)} {noun}, {total} min")
+      - path: tests/test_report.py
+        find: '"B: 1 bookings, 30 min"'
+        replace: '"B: 1 booking, 30 min"'
+    hidden_tests:
+      tests/test_hidden_plural.py: |
+        from booking.calendar import Calendar
+        from booking.models import Booking
+        from booking.report import summary
+
+        def test_plural():
+            calendar = Calendar()
+            calendar.add(Booking("ann", "A", 540, 600))
+            calendar.add(Booking("bob", "A", 600, 660))
+            calendar.add(Booking("cy", "B", 540, 570))
+            assert summary(calendar) == ["A: 2 bookings, 120 min", "B: 1 booking, 30 min"]
+
+  - id: ho-refactor-rename-billable
+    pair: pricing
+    instruction: "Rename billable_minutes to rounded_minutes everywhere."
+    reference:
+      - path: booking/pricing.py
+        find: "billable_minutes"
+        replace: "rounded_minutes"
+        all: true
+      - path: tests/test_pricing.py
+        find: "billable_minutes"
+        replace: "rounded_minutes"
+        all: true
+    hidden_tests:
+      tests/test_hidden_rename.py: |
+        import booking.pricing as pricing
+
+        def test_renamed():
+            assert pricing.rounded_minutes(50) == 60
+            assert not hasattr(pricing, "billable_minutes")
+    expect_absent_in_repo: ["billable_minutes"]
+
+  - id: ho-fix-peak-surcharge
+    pair: pricing
+    instruction: "The peak surcharge should be 20%, but bookings over lunch are only charged 10% more. Fix it."
+    mutate:
+      - path: booking/pricing.py
+        find: "        base = base * 120 // 100"
+        replace: "        base = base * 110 // 100"
+    reference:
+      - path: booking/pricing.py
+        find: "        base = base * 110 // 100"
+        replace: "        base = base * 120 // 100"
+    expect_files: [booking/pricing.py]

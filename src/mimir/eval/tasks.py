@@ -25,6 +25,7 @@ from mimir.worktree import WorktreeError, WorktreeManager
 log = get_logger(__name__)
 
 CORPUS = Path(__file__).parent / "corpus" / "tasks.yaml"
+HELDOUT = Path(__file__).parent / "corpus" / "tasks_heldout.yaml"
 PROJECTS = Path(__file__).parent / "corpus" / "projects"
 
 
