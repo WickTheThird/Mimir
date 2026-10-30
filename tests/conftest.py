@@ -31,7 +31,7 @@ def isolated_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     reset_approval_broker()
 
     settings = config.load_settings(
-        {"home": str(home), "knowledge": {"root": str(home / "knowledge")}}
+        {"home": str(home), "knowledge": {"root": str(home / "knowledge"), "sweep": False}}
     )
     settings.ensure_directories()
     monkeypatch.setattr(config, "get_settings", lambda: settings)

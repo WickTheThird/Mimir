@@ -12,6 +12,7 @@ from mimir.agent.procedure import (
     apply_symbol_changes,
     changed_paths,
     clean_path,
+    drop_duplicates,
     example_test,
     expectation_gaps,
     failure_excerpt,
@@ -30,6 +31,7 @@ from mimir.agent.procedure import (
     with_extra_test,
     working_state,
 )
+from mimir.decide import Verdict
 from mimir.eval.tasks import HELDOUT, build_project, grade, load_tasks
 from mimir.llm.base import ChatResponse
 from mimir.tools.code import scrubbed_env
@@ -457,3 +459,43 @@ async def test_a_probe_that_ignores_the_values_the_task_gives_does_not_count(tmp
         "    assert format_time(570) == '09:30'\n"
     )
     assert await probe_test(ProbeRouter(vague), root, task.instruction, located, PYTHON) is None
+
+
+def test_a_definition_pasted_twice_is_removed_and_a_different_one_reported(tmp_path):
+    task = TASKS["fix-vat-truncates"]
+    root = build_project(task, tmp_path)
+    target = root / "invoicing/tax.py"
+    original = target.read_text()
+    target.write_text(original + "\n\n" + original.split("\n\n\n", 1)[1])
+    assert drop_duplicates(root, ["invoicing/tax.py"]) == []
+    assert target.read_text().count("def vat_for") == 1
+    target.write_text(original + "\n\ndef vat_for(net_minor, rate_percent):\n    return 0\n")
+    assert drop_duplicates(root, ["invoicing/tax.py"]) == [
+        "invoicing/tax.py defines vat_for twice, differently; keep one"
+    ]
+
+
+async def test_a_failing_probe_vetoes_an_already_done_verdict(tmp_path):
+    class SaysDone:
+        available = True
+
+        async def decide_async(self, context, fields, session_id=""):
+            return {"state": Verdict("state", "already_done", 1.0, {"already_done": 1.0})}
+
+    task = TASKS["fix-store-missing-traceback"]
+    root = project("fix-store-missing-traceback", tmp_path)
+    failing = (
+        "from invoicing.store import InvoiceStore\n\n\ndef test_task():\n"
+        "    assert InvoiceStore().numbers() == ['INV-2026-099']\n"
+    )
+    router = ScriptedRouter()
+    router.queues["test"] = [{"test": failing}]
+    report = await run_procedure(
+        router,
+        root,
+        task.instruction,
+        test_command=task.test_command,
+        decider=SaysDone(),
+        max_rounds=1,
+    )
+    assert report.outcome != "already_done"

@@ -16,6 +16,9 @@ from mimir.config import Settings, get_settings
 from mimir.llm.base import ChunkType, GenerationOptions, LLMMessage, ToolCall
 from mimir.llm.router import ModelRouter
 from mimir.logging import get_logger
+from mimir.skills.installed import InstalledSkill
+from mimir.skills.installed import instructions as skill_instructions
+from mimir.skills.installed import select as select_skills
 from mimir.tools.base import ToolContext, ToolRegistry, ToolResult
 
 log = get_logger(__name__)
@@ -128,6 +131,12 @@ class AgentLoop:
         self.glossary: Any = None
         """Set by the caller. Absent is fine; the loop just works harder."""
 
+        self.context = ""
+        """What the operator profile says about how they work and this project."""
+
+        self.installed: list[InstalledSkill] = []
+        """The operator's installed skills; the ones a message calls for join that turn."""
+
         self.observed: list[str] = []
         """Every tool result of this turn, as the ground truth for grounding."""
 
@@ -159,7 +168,9 @@ class AgentLoop:
 
     def system_for(self, instruction: str) -> str:
         """The system message for this turn. Rebuilt, never appended to."""
-        return self.system
+        skills = skill_instructions(select_skills(self.installed, instruction))
+        parts = [self.system, self.context, skills]
+        return "\n\n".join(p for p in parts if p)
 
     def _fields(self, name: str) -> set[str]:
         spec = self.registry.get(name)

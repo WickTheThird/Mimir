@@ -10,6 +10,7 @@ from typing import Any
 
 import typer
 from rich.live import Live
+from rich.markdown import Markdown
 from rich.spinner import Spinner
 from rich.table import Table
 from rich.text import Text
@@ -19,6 +20,8 @@ from mimir.cli import render
 from mimir.cli.approvals import attach_cli_approvals
 from mimir.config import get_settings, reset_settings_cache
 from mimir.eval import tasks as coding_tasks
+from mimir.knowledge import sweep as operator_sweep
+from mimir.skills import installed as installed_skills
 from mimir.graph.runner import EventType, InvestigationRunner, RunEvent
 from mimir.logging import configure_logging
 from mimir.models.state import EnvironmentContext, InvestigationState
@@ -323,6 +326,36 @@ def calibrate(
     report = _calibrate(samples_from(results, sessions))
     console.print(f"[dim]{len(results)} scored cases across {len(run_ids)} run(s)[/dim]")
     console.print(render(report))
+
+
+@app.command()
+def sweep() -> None:
+    """Read memory, instructions, sessions and shell history into the local operator profile."""
+    settings = get_settings()
+    store = settings.home / "profile"
+    profile, stats = operator_sweep.refresh(store, None, (Path.cwd(),))
+    skills = installed_skills.discover()
+    console.print(f"read {stats.summary()}")
+    counts = (f"{len(profile['projects'])} projects, {len(profile['how_you_work'])} working rules, "
+              f"{len(profile['commands'])} command shapes, {len(skills)} installed skills")
+    console.print(counts)
+    console.print(f"[dim]profile at {store / 'profile.md'}[/dim]")
+
+
+@app.command()
+def profile(
+    resume: bool = typer.Option(False, "--continue", help="Where you left off in this directory."),
+    directory: Path = typer.Option(Path.cwd(), "--dir", help="The directory to continue in."),
+) -> None:
+    """Show the operator profile, or where you left off."""
+    data = operator_sweep.load_profile(get_settings().home / "profile")
+    if not data:
+        console.print("[dim]no profile yet: run mimir sweep[/dim]")
+        raise typer.Exit(1)
+    if resume:
+        console.print(Markdown(operator_sweep.continuation(data, directory)))
+    else:
+        console.print(Markdown(operator_sweep.profile_markdown(data)))
 
 
 @app.command()

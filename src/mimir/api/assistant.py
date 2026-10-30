@@ -8,6 +8,7 @@ import re
 import time
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 from mimir.agent.events import AgentEventType
@@ -18,9 +19,13 @@ from mimir.api.agent_mode import _overview as overview
 from mimir.api.change import Change, change_markdown, is_change_request, make_change
 from mimir.decide import Choice, build_decider, decide_async
 from mimir.decide.local import LocalDecider
+from mimir.knowledge.operator import OPERATOR
+from mimir.knowledge.sweep import brief, continuation
 from mimir.llm.base import GenerationOptions, LLMMessage, ModelError
 from mimir.logging import get_logger
 from mimir.mcp.server import search_code_impl
+from mimir.skills.installed import instructions as skill_instructions
+from mimir.skills.installed import select as select_skills
 from mimir.tools.repo import get_repository_directory
 from mimir.tools.trace import (
     answer_markdown,
@@ -36,7 +41,10 @@ from mimir.verify.grounding import check as grounding
 
 log = get_logger(__name__)
 
-INTENTS: tuple[str, ...] = ("locate", "trace", "explain", "gap", "scope", "change", "live", "draft", "revise", "chat")
+INTENTS: tuple[str, ...] = (
+    "locate", "trace", "explain", "gap", "scope", "change", "live", "draft", "revise", "continue",
+    "chat",
+)
 INTENT_HELP = {
     "locate": "where something is in the code",
     "trace": "how a feature flows end to end",
@@ -47,6 +55,7 @@ INTENT_HELP = {
     "live": "what is running or failing in the clusters right now",
     "draft": "write a reply or message for someone",
     "revise": "change, shorten, or double-check the previous answer",
+    "continue": "where the operator left off and what is still open",
     "chat": "anything else",
 }
 
@@ -93,6 +102,9 @@ REVISE = _R(r"^\s*(?:(?:ok|okay|so|well|and|alright),?\s+)?(make (it|the reply|t
             r"are you (sure|100|certain)|so (then )?what (exactly )?should|(ok|okay|so),? (then|and)|"
             r"or (we|i) could|(well|but) (he|she|they|we|i) (can|could)|you say)")
 LOCATE = _R(r"\b(where|which files?|in what files?|find)\b")
+CONTINUE = _R(r"^\s*(?:ok\s+|so\s+|hey\s+)?(?:where (?:were|did) we(?: leave off)?|"
+              r"where did i leave off|what was i (?:doing|working on)|pick up where|catch me up|"
+              r"remind me where|what(?:'s| is) still open)")
 
 
 def rule_intent(question: str, has_history: bool, *, regions: tuple[str, ...] = ()) -> str | None:
@@ -103,6 +115,9 @@ def rule_intent(question: str, has_history: bool, *, regions: tuple[str, ...] = 
         return "live"
     if re.fullmatch(r"(thanks|thank you|thx|cool|great|nice|perfect|ok|okay)[\s!.]*", q, re.I):
         return "chat"
+    bare = re.fullmatch(r"(continue|carry on|go on)[\s!.]*", q, re.I)
+    if CONTINUE.search(q) or (bare and not has_history):
+        return "continue"
     if re.match(r"^(hi|hey|hello|yo|good (morning|afternoon|evening))\b[\s,!.]*(there)?[\s,!.]*(how are you|how's it going|what's up)?[\s?!.]*$", q, re.I):
         return "chat"
     if has_history and len(q) < 220 and REVISE.search(q):
@@ -310,6 +325,38 @@ Rules:
 """
 
 
+def _repo_root(turn: Turn, runner: Any) -> Path | None:
+    try:
+        return get_repository_directory(runner.settings).resolve(turn.repo).root if turn.repo else None
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _system(turn: Turn, runner: Any) -> str:
+    """The answer prompt, with the operator profile and any skill the message names."""
+    profile = OPERATOR.current(runner.settings)
+    root = _repo_root(turn, runner)
+    parts = [SYSTEM]
+    if profile:
+        parts.append("ABOUT THE OPERATOR (from their own memory and sessions):\n"
+                     + brief(profile, root or Path.home(), budget=2500))
+    skills = skill_instructions(select_skills(OPERATOR.skills, turn.question))
+    if skills:
+        parts.append(skills)
+    return "\n\n".join(parts)
+
+
+def _continuation(turn: Turn, runner: Any) -> str:
+    profile = OPERATOR.current(runner.settings)
+    if not profile:
+        return "No profile yet: the first sweep of memory and sessions is running or found nothing."
+    root = _repo_root(turn, runner)
+    if root is None:
+        projects = list(profile.get("projects", {}))
+        root = Path(projects[0]) if projects else Path.home()
+    return continuation(profile, root)
+
+
 def conversation(messages: list[Any], *, budget: int = 14000) -> tuple[str, list[tuple[str, str]]]:
     """The latest user message in full, and earlier turns newest first until the budget runs out."""
     turns = [(getattr(m, "role", ""), (getattr(m, "content", "") or "").strip()) for m in messages]
@@ -339,7 +386,7 @@ def _no_code(text: str, question: str) -> str:
 
 
 async def answer(turn: Turn, runner: Any, *, brief: bool = False) -> str:
-    msgs = [LLMMessage.system(SYSTEM)]
+    msgs = [LLMMessage.system(_system(turn, runner))]
     for role, text in turn.history:
         msgs.append(LLMMessage.user(text) if role == "user" else LLMMessage.assistant(text))
     evidence = "\n\n".join(turn.evidence) or "(no tools were needed for this message)"
@@ -378,7 +425,7 @@ async def respond(messages: list[Any], runner: Any, settings: Any) -> AsyncItera
                 intent = part.text
             answered = answered or part.kind == "answer"
             yield part
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         log.exception("assistant_failed")
         yield Part("answer", f"MIMIR hit an error answering this: {type(exc).__name__}: {exc}")
         answered = True
@@ -404,9 +451,13 @@ async def _respond(messages: list[Any], runner: Any, settings: Any) -> AsyncIter
     try:
         async for part in gather(turn, runner, settings):
             yield part
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         log.exception("assistant_gather_failed")
         turn.evidence.append(f"(gathering failed: {type(exc).__name__}: {exc})")
+    if turn.intent == "continue":
+        took = f"*Worked for {time.time() - started:.0f}s*"
+        yield Part("answer", f"{took}\n\n{_continuation(turn, runner)}")
+        return
     if turn.change is not None:
         yield Part("answer", f"*Worked for {time.time() - started:.0f}s*\n\n{change_markdown(turn.change)}")
         return

@@ -12,6 +12,7 @@ from prompt_toolkit import PromptSession
 from prompt_toolkit.completion import WordCompleter
 from prompt_toolkit.history import FileHistory
 from rich.console import Console
+from rich.markdown import Markdown
 from rich.table import Table
 from rich.text import Text
 
@@ -27,8 +28,11 @@ from mimir.cli.coding import (
 from mimir.config import get_settings
 from mimir.graph.runner import EventType, InvestigationRunner
 from mimir.graph.triage import Triage, triage
+from mimir.knowledge.sweep import continuation, profile_markdown, project_for, refresh
 from mimir.logging import configure_logging, get_logger
 from mimir.models.state import EnvironmentContext, InvestigationState
+from mimir.skills.installed import discover as discover_installed_skills
+from mimir.skills.registry import get_skill_registry
 
 log = get_logger(__name__)
 
@@ -56,7 +60,10 @@ SLASH_COMMANDS = {
     "/evidence": "list the evidence gathered so far",
     "/commands": "list proposed and executed commands",
     "/hypotheses": "show ranked hypotheses",
-    "/skills": "list available skills",
+    "/skills": "list available skills, MIMIR's and the ones installed for Claude and Codex",
+    "/continue": "where you left off in this directory, from your sessions and memory",
+    "/profile": "what the startup sweep learned about how you work",
+    "/sweep": "read memory, sessions and history again",
     "/sessions": "list past conversations, most recent first",
     "/open": "reopen a past conversation, /open <id>",
     "/session": "show the current session id and summary",
@@ -98,6 +105,33 @@ def _banner_facts(settings: Any) -> dict[str, str]:
     }
 
 
+def profile_store(settings: Any) -> Path:
+    return Path(settings.home) / "profile"
+
+
+async def _load_operator(console: Console, runner: Any, settings: Any) -> None:
+    """The startup sweep: memory, sessions and history read once, then only what changed."""
+    if not settings.knowledge.sweep:
+        return
+    try:
+        profile, stats = await asyncio.to_thread(
+            refresh, profile_store(settings), None, (Path.cwd(),)
+        )
+        skills = await asyncio.to_thread(discover_installed_skills)
+    except OSError as exc:
+        console.print(Text(f"startup sweep skipped: {exc}", style="yellow"))
+        return
+    runner.operator_profile = profile
+    runner.installed_skills = skills
+    console.print(Text(f"read {stats.summary()}; {len(skills)} installed skills", style="dim"))
+    found = project_for(profile, Path.cwd())
+    if found:
+        _, project = found
+        last = (project["recent_requests"] or [""])[0]
+        console.print(Text(
+            f"last here {project['last'][:10]}: {last[:110]}  (/continue for more)", style="dim"))
+
+
 async def run_repl(console: Console) -> None:
     settings = get_settings()
     # Every other command surface quiets its logging; this one never did, so
@@ -120,6 +154,7 @@ async def run_repl(console: Console) -> None:
     console.print(
         Text(BANNER.format(version=__version__, **_banner_facts(settings)), style="dim")
     )
+    await _load_operator(console, runner, settings)
     environment = EnvironmentContext(
         cluster_context=settings.kubernetes.default_context,
         namespace=settings.kubernetes.default_namespace,
@@ -146,6 +181,8 @@ async def run_repl(console: Console) -> None:
                 state = None
                 ops = None
                 console.print(Text("started a new session", style="dim"))
+            elif action == "sweep":
+                await _load_operator(console, runner, settings)
             elif isinstance(action, AgentView):
                 coding = action
             elif action == "done":
@@ -383,10 +420,21 @@ def _handle_slash(
         table = render.render_hypotheses(state) if state else None
         console.print(table or Text("no hypotheses yet", style="dim"))
     elif command == "/skills":
-        from mimir.skills.registry import get_skill_registry
-
         for skill in get_skill_registry().all():
             console.print(f"  {skill.name:<40} {skill.when_to_use[:70]}")
+        for skill in getattr(runner, "installed_skills", None) or []:
+            console.print(f"  {skill.name:<40} {skill.source:<14} {skill.description[:56]}")
+    elif command == "/continue":
+        profile = getattr(runner, "operator_profile", None) or {}
+        console.print(Markdown(continuation(profile, Path.cwd())))
+    elif command == "/profile":
+        profile = getattr(runner, "operator_profile", None) or {}
+        if profile:
+            console.print(Markdown(profile_markdown(profile)))
+        else:
+            console.print(Text("no profile yet: /sweep reads memory and sessions", style="dim"))
+    elif command == "/sweep":
+        return "sweep"
     elif command == "/session":
         if state:
             console.print(render.render_session_summary(state))

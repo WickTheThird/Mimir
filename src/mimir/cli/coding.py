@@ -21,6 +21,7 @@ from mimir.agent.events import AgentEvent, AgentEventType, TimelineEntry
 from mimir.agent.loop import format_arguments
 from mimir.agent.procedure import describe_stage, run_procedure
 from mimir.api.change import decider_for, diff_of, is_change_request
+from mimir.knowledge.sweep import brief
 from mimir.llm.base import LLMMessage
 from mimir.logging import get_logger
 from mimir.tools.base import ToolResult
@@ -514,6 +515,13 @@ def _glossary(settings: Any) -> Any:
         return None
 
 
+def _bind_operator(agent: Any, runner: Any, root: Path) -> None:
+    """What the startup sweep learned about the operator, for this repository."""
+    profile = getattr(runner, "operator_profile", None) or {}
+    agent.context = brief(profile, root) if profile else ""
+    agent.installed = list(getattr(runner, "installed_skills", None) or [])
+
+
 def start_ops_view(console: Console, runner: Any, environment: Any) -> AgentView:
     """A loop that reads the estate, for a request that already names its target."""
     from mimir.agent.ops import OpsAgent
@@ -529,6 +537,7 @@ def start_ops_view(console: Console, runner: Any, environment: Any) -> AgentView
     )
     agent.ctx.environment = environment
     agent.glossary = _glossary(runner.settings)
+    _bind_operator(agent, runner, Path.cwd())
     return AgentView(console, agent)
 
 
@@ -633,6 +642,7 @@ def start_coding_session(
         settings=runner.settings,
     )
     agent.glossary = _glossary(runner.settings)
+    _bind_operator(agent, runner, resolved.root)
     view = AgentView(
         console, agent, task=worktree.name, repo=resolved.name, root=worktree.root
     )

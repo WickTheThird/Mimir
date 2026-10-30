@@ -1084,6 +1084,40 @@ def undefined_names(source: str, filename: str = "<module>") -> set[str]:
     return missing
 
 
+def drop_duplicates(root: Path, changed: list[str]) -> list[str]:
+    """Remove a top-level definition or import repeated word for word; report ones that differ."""
+    problems = []
+    for path in changed:
+        if not path.endswith(".py") or not (root / path).exists():
+            continue
+        text = (root / path).read_text(encoding="utf-8")
+        try:
+            tree = ast.parse(text)
+        except SyntaxError:
+            continue
+        seen: dict[str, str] = {}
+        drop: list[tuple[int, int]] = []
+        for node in tree.body:
+            key = _node_key(node) or (
+                ast.dump(node) if isinstance(node, ast.Import | ast.ImportFrom) else None
+            )
+            if key is None:
+                continue
+            dump = ast.dump(node)
+            if key in seen and seen[key] == dump:
+                drop.append(_span(node))
+            elif key in seen:
+                problems.append(f"{path} defines {key} twice, differently; keep one")
+            seen[key] = dump
+        if drop:
+            lines = text.splitlines()
+            for start, end in sorted(drop, reverse=True):
+                del lines[start - 1 : end]
+            cleaned = re.sub(r"\n{4,}", "\n\n\n", "\n".join(lines)).rstrip("\n") + "\n"
+            (root / path).write_text(cleaned, encoding="utf-8")
+    return problems
+
+
 def add_missing_imports(root: Path, changed: list[str]) -> list[str]:
     added = []
     for path in changed:
@@ -1350,6 +1384,7 @@ async def run_procedure(
             "could not find the code this task is about; name a file, function or error",
         )
 
+    probe = None
     if not baseline.failing and report.method == "edit":
         started = time.time()
         probe = (
@@ -1357,7 +1392,9 @@ async def run_procedure(
             if "pytest" in command and not located.new_names
             else None
         )
-        done = probe is True or await _already_done(decider, instruction, root, located)
+        done = probe is True or (
+            probe is None and await _already_done(decider, instruction, root, located)
+        )
         report.stage("already_done", started, verdict=done, probe=probe)
         if done:
             return _finish(report, root, baseline, "already_done", "the code already does this")
@@ -1407,6 +1444,7 @@ async def run_procedure(
             broken = syntax_errors(root, changed)
             if not broken:
                 changed = drop_noise(root, changed, current)
+                problems = [*problems, *drop_duplicates(root, changed)]
                 imported = add_missing_imports(root, changed)
                 if imported:
                     problems = [*problems, *(f"added a missing import: {i}" for i in imported)]
@@ -1475,6 +1513,7 @@ async def run_procedure(
                 and no_change == len(SAMPLES)
                 and baseline.passed
                 and not located.new_names
+                and probe is not False
             ):
                 return _finish(
                     report,

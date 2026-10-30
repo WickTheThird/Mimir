@@ -12,12 +12,13 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
 from mimir import __version__
+from mimir.api.auth import active_keys
 from mimir.api.deps import shutdown_runner
 from mimir.api.openai_facade import router as facade_router
 from mimir.api.routes.investigations import router as investigations_router
 from mimir.api.routes.system import router as system_router
-from mimir.api.auth import active_keys
 from mimir.config import Settings, get_settings
+from mimir.knowledge.operator import OPERATOR
 from mimir.logging import configure_logging, correlation_context, get_logger
 from mimir.observability.metrics import METRICS
 
@@ -58,6 +59,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     except Exception as exc:  # noqa: BLE001 - the API is still useful without history
         log.warning("persistence_unavailable", error=str(exc))
 
+    OPERATOR.current(settings)
     yield
 
     await shutdown_runner()

@@ -285,6 +285,8 @@ class KnowledgeConfig(BaseModel):
     max_snippet_chars: int = 1200
     stale_after_days: int = 180
     top_k: int = 8
+    sweep: bool = True
+    """Read the operator's memory, sessions and history at startup into a local profile."""
 
     @field_validator("root")
     @classmethod
