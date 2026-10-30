@@ -11,6 +11,7 @@ import json
 import keyword
 import re
 import subprocess
+import symtable
 import sys
 import time
 from collections import defaultdict
@@ -63,8 +64,9 @@ could default does done each even every fails fixes from have here instead into 
 like make might more most must need never only other over same should since some still
 such than that their them then there these they this those through under until using
 very want were what when where which while will with without would your code function
-file files test tests bug report returns return comes show shows instead print prints
-added adding
+file files test tests bug returns return comes show shows instead print prints
+added adding the and for are but not you all any can had has her his its one our out
+say says said get got let put see set use was who why how now new may yes per own
 """,
     )
 )
@@ -450,6 +452,10 @@ def locate(root: Path, instruction: str, baseline: TestRun) -> Located:
         found = [p for p in _grep_files(root, word) if not is_test(p)]
         for path in found:
             credit(path, min(2.0, 2.0 / len(found)), f"mentions {word}")
+        for path in files:
+            stem = path.rsplit("/", 1)[-1].rsplit(".", 1)[0].lower()
+            if not is_test(path) and stem in (word, f"{word}s", word.removesuffix("s")):
+                credit(path, 4, f"named {stem}")
     spec: dict[str, str] = {}
     for test_id in baseline.failing[:6]:
         test_path = test_id.partition("::")[0]
@@ -1054,6 +1060,68 @@ def example_test(root: Path, instruction: str) -> Path | None:
     return target
 
 
+def undefined_names(source: str, filename: str = "<module>") -> set[str]:
+    try:
+        table = symtable.symtable(source, filename, "exec")
+    except SyntaxError:
+        return set()
+    assigned = {s.get_name() for s in table.get_symbols() if s.is_assigned() or s.is_imported()}
+    missing: set[str] = set()
+
+    def walk(scope: symtable.SymbolTable) -> None:
+        for symbol in scope.get_symbols():
+            name = symbol.get_name()
+            module_level = scope is table
+            if not symbol.is_referenced() or not (symbol.is_global() or module_level):
+                continue
+            if name in assigned or name in KNOWN or symbol.is_parameter():
+                continue
+            missing.add(name)
+        for child in scope.get_children():
+            walk(child)
+
+    walk(table)
+    return missing
+
+
+def add_missing_imports(root: Path, changed: list[str]) -> list[str]:
+    added = []
+    for path in changed:
+        if not path.endswith(".py") or not (root / path).exists():
+            continue
+        text = (root / path).read_text(encoding="utf-8")
+        lines = text.splitlines()
+        new_imports = []
+        for name in sorted(undefined_names(text, path)):
+            homes = sorted(
+                {
+                    p
+                    for p, _, line in _grep_word(root, name)
+                    if p.endswith(".py")
+                    and p != path
+                    and not is_test(p)
+                    and _defines(line, name)
+                    and not line.startswith((" ", "\t"))
+                }
+            )
+            if len(homes) != 1:
+                continue
+            module = homes[0].removesuffix(".py").removeprefix("src/").replace("/", ".")
+            new_imports.append(f"from {module} import {name}")
+        if not new_imports:
+            continue
+        try:
+            tree = ast.parse(text)
+        except SyntaxError:
+            continue
+        imports = [n for n in tree.body if isinstance(n, ast.Import | ast.ImportFrom)]
+        at = (imports[-1].end_lineno or 0) if imports else 0
+        lines[at:at] = new_imports + ([] if imports else [""])
+        (root / path).write_text("\n".join(lines) + "\n", encoding="utf-8")
+        added += [f"{path}: {line}" for line in new_imports]
+    return added
+
+
 def changed_paths(root: Path) -> list[str]:
     _git(root, "add", "-N", ".")
     return [p for p in _git(root, "diff", "--name-only").splitlines() if p]
@@ -1104,6 +1172,10 @@ async def probe_test(
     except SyntaxError:
         return None
     tests = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name.startswith("test")]
+    given = [a or b for a, b in re.findall(r"'([^']{2,})'|\"([^\"]{2,})\"", instruction)]
+    given += re.findall(r"(?<![\w.])\d+(?:\.\d+)?(?![\w.])", instruction)
+    if given and not any(value in source for value in given):
+        return None
     defined = {name for p in located.editable for name, _, _ in symbols_of(root, p)}
     used = {
         getattr(n, "id", None) or getattr(n, "attr", None)
@@ -1335,6 +1407,9 @@ async def run_procedure(
             broken = syntax_errors(root, changed)
             if not broken:
                 changed = drop_noise(root, changed, current)
+                imported = add_missing_imports(root, changed)
+                if imported:
+                    problems = [*problems, *(f"added a missing import: {i}" for i in imported)]
                 if not changed and not problems:
                     no_change += 1
             if broken or not changed:

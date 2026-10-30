@@ -332,7 +332,7 @@ def bench(
     model: str = typer.Option("", "--model", help="Run every role on this model."),
     context: int = typer.Option(0, "--context", help="Context window to assume."),
     out: Path | None = typer.Option(None, "--out", help="Write results as JSON here."),
-    heldout: bool = typer.Option(False, "--heldout", help="Run the held-out tasks instead."),
+    heldout: int = typer.Option(0, "--heldout", help="Run held-out set 1 or 2 instead."),
 ) -> None:
     """Run the agentic coding tasks and grade them with hidden tests."""
     settings = get_settings()
@@ -345,7 +345,7 @@ def bench(
             profile.context_window = context
     runner = _build_runner(quiet=True)
     wanted = {i.strip() for i in only.split(",") if i.strip()}
-    corpus = coding_tasks.HELDOUT if heldout else coding_tasks.CORPUS
+    corpus = {1: coding_tasks.HELDOUT, 2: coding_tasks.HELDOUT2}.get(heldout, coding_tasks.CORPUS)
     selected = [t for t in coding_tasks.load_tasks(corpus) if not wanted or t.id in wanted]
     used = model or settings.models.profiles[settings.models.routing.default].model
     base = settings.home / "bench"

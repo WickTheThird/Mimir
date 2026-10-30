@@ -26,6 +26,7 @@ log = get_logger(__name__)
 
 CORPUS = Path(__file__).parent / "corpus" / "tasks.yaml"
 HELDOUT = Path(__file__).parent / "corpus" / "tasks_heldout.yaml"
+HELDOUT2 = Path(__file__).parent / "corpus" / "tasks_heldout2.yaml"
 PROJECTS = Path(__file__).parent / "corpus" / "projects"
 
 

@@ -7,6 +7,7 @@ from pathlib import Path
 import pytest
 
 from mimir.agent.procedure import (
+    add_missing_imports,
     apply_model_edits,
     apply_symbol_changes,
     changed_paths,
@@ -29,7 +30,7 @@ from mimir.agent.procedure import (
     with_extra_test,
     working_state,
 )
-from mimir.eval.tasks import build_project, grade, load_tasks
+from mimir.eval.tasks import HELDOUT, build_project, grade, load_tasks
 from mimir.llm.base import ChatResponse
 from mimir.tools.code import scrubbed_env
 
@@ -418,3 +419,41 @@ async def test_a_probe_that_fails_means_a_change_is_needed_and_a_broken_one_mean
         "    assert InvoiceStore().numbers() == ['x']\n"
     )
     assert await probe_test(ProbeRouter(asserting), root, "t", located, PYTHON) is False
+
+
+HELD = {t.id: t for t in load_tasks(HELDOUT)}
+
+
+def test_a_file_named_like_a_task_word_is_located(tmp_path):
+    task = HELD["ho-fix-report-plural"]
+    root = build_project(task, tmp_path)
+    located = locate(root, task.instruction, run_suite(root, task.test_command, PYTHON))
+    assert "booking/report.py" in located.editable[:2], located.reasons
+
+
+def test_a_name_used_but_not_imported_is_imported_from_its_module(tmp_path):
+    task = HELD["ho-feature-min-booking"]
+    root = build_project(task, tmp_path)
+    target = root / "booking/calendar.py"
+    target.write_text(
+        target.read_text().replace(
+            '            raise ValueError("a booking must end after it starts")\n',
+            '            raise ValueError("a booking must end after it starts")\n'
+            "        if booking.minutes < MIN_BOOKING_MINUTES:\n"
+            '            raise ValueError("too short")\n',
+        )
+    )
+    added = add_missing_imports(root, ["booking/calendar.py"])
+    assert added == ["booking/calendar.py: from booking.config import MIN_BOOKING_MINUTES"]
+    assert run_suite(root, task.test_command, PYTHON).passed
+
+
+async def test_a_probe_that_ignores_the_values_the_task_gives_does_not_count(tmp_path):
+    task = HELD["ho-feature-report-hours"]
+    root = build_project(task, tmp_path)
+    located = locate(root, task.instruction, run_suite(root, task.test_command, PYTHON))
+    vague = (
+        "from booking.times import format_time\n\n\ndef test_task():\n"
+        "    assert format_time(570) == '09:30'\n"
+    )
+    assert await probe_test(ProbeRouter(vague), root, task.instruction, located, PYTHON) is None

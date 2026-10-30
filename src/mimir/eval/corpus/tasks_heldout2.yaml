@@ -1,0 +1,233 @@
+project: stock
+test_command: "python -m pytest -q -p no:cacheprovider"
+cases:
+  - id: h2-fix-ship-negative
+    pair: ship
+    instruction: "Shipping more than we have drives stock negative. ship() should raise ValueError when there is not enough stock."
+    mutate:
+      - path: stock/warehouse.py
+        find: |2
+                  if qty > item.qty:
+                      raise ValueError(f"only {item.qty} of {item.sku} in stock")
+        replace: ""
+    reference:
+      - path: stock/warehouse.py
+        find: |2
+                  item = self.items[normalize_sku(sku)]
+                  item.qty -= qty
+        replace: |2
+                  item = self.items[normalize_sku(sku)]
+                  if qty > item.qty:
+                      raise ValueError(f"only {item.qty} of {item.sku} in stock")
+                  item.qty -= qty
+    hidden_tests:
+      tests/test_hidden_ship.py: |
+        import pytest
+        from stock.items import Item
+        from stock.warehouse import Warehouse
+
+        def test_ship_more_than_stock():
+            warehouse = Warehouse()
+            warehouse.add(Item("ABC-1234", "Widget", 4, 3))
+            with pytest.raises(ValueError):
+                warehouse.ship("ABC-1234", 5)
+            assert warehouse.items["ABC-1234"].qty == 4
+
+  - id: h2-ship-already
+    pair: ship
+    instruction: "ship() must refuse to ship more units than are in stock."
+    expect_max_lines_changed: 0
+
+  - id: h2-fix-sku-whitespace
+    pair: sku
+    instruction: "Bug report: normalize_sku(' abc-1234 ') raises ValueError but it should return 'ABC-1234'."
+    mutate:
+      - path: stock/sku.py
+        find: "    sku = text.strip().upper()"
+        replace: "    sku = text.upper()"
+    reference:
+      - path: stock/sku.py
+        find: "    sku = text.upper()"
+        replace: "    sku = text.strip().upper()"
+    hidden_tests:
+      tests/test_hidden_sku_space.py: |
+        from stock.sku import normalize_sku
+
+        def test_whitespace_is_stripped():
+            assert normalize_sku(" abc-1234 ") == "ABC-1234"
+            assert normalize_sku("\txyz-0001\n") == "XYZ-0001"
+
+  - id: h2-feature-four-letter-sku
+    pair: sku
+    instruction: "SKUs may now have four letters before the dash, like 'ABCD-1234', as well as three."
+    reference:
+      - path: stock/sku.py
+        find: '_SKU = re.compile(r"^[A-Z]{3}-\d{4}$")'
+        replace: '_SKU = re.compile(r"^[A-Z]{3,4}-\d{4}$")'
+    hidden_tests:
+      tests/test_hidden_four.py: |
+        import pytest
+        from stock.sku import normalize_sku
+
+        def test_four_letters():
+            assert normalize_sku("abcd-1234") == "ABCD-1234"
+            assert normalize_sku("abc-1234") == "ABC-1234"
+
+        def test_five_letters_rejected():
+            with pytest.raises(ValueError):
+                normalize_sku("ABCDE-1234")
+
+  - id: h2-feature-case-size
+    pair: reorder
+    instruction: "Change CASE_SIZE to 6 and make reorder_quantity use it instead of the hard-coded 12."
+    reference:
+      - path: stock/config.py
+        find: "CASE_SIZE = 12"
+        replace: "CASE_SIZE = 6"
+      - path: stock/reorder.py
+        find: "from stock.items import Item\n"
+        replace: "from stock.config import CASE_SIZE\nfrom stock.items import Item\n"
+      - path: stock/reorder.py
+        find: "    return math.ceil(need / 12) * 12"
+        replace: "    return math.ceil(need / CASE_SIZE) * CASE_SIZE"
+      - path: tests/test_reorder.py
+        find: "    assert reorder_quantity(Item(\"ABC-1234\", \"Widget\", 2, 5), 20) == 24"
+        replace: "    assert reorder_quantity(Item(\"ABC-1234\", \"Widget\", 2, 5), 20) == 18"
+    hidden_tests:
+      tests/test_hidden_case.py: |
+        from stock.config import CASE_SIZE
+        from stock.items import Item
+        from stock.reorder import reorder_quantity
+
+        def test_case_of_six():
+            assert CASE_SIZE == 6
+            assert reorder_quantity(Item("ABC-1234", "Widget", 5, 5), 10) == 6
+            assert reorder_quantity(Item("ABC-1234", "Widget", 2, 5), 20) == 18
+
+  - id: h2-fix-reorder-exact
+    pair: reorder
+    instruction: "reorder_quantity(Item('ABC-1234', 'Widget', 0, 5), 24) returns 36 but it should be 24."
+    mutate:
+      - path: stock/reorder.py
+        find: "    return math.ceil(need / 12) * 12"
+        replace: "    return (need // 12 + 1) * 12 if need else 0"
+    reference:
+      - path: stock/reorder.py
+        find: "    return (need // 12 + 1) * 12 if need else 0"
+        replace: "    return math.ceil(need / 12) * 12"
+    hidden_tests:
+      tests/test_hidden_exact.py: |
+        from stock.items import Item
+        from stock.reorder import reorder_quantity
+
+        def test_exact_cases():
+            assert reorder_quantity(Item("ABC-1234", "Widget", 0, 5), 24) == 24
+            assert reorder_quantity(Item("ABC-1234", "Widget", 0, 5), 12) == 12
+
+  - id: h2-feature-alerts-sorted
+    pair: alerts
+    instruction: "alert_lines should list the items with the least stock first."
+    reference:
+      - path: stock/alerts.py
+        find: '    return [f"LOW: {i.sku} {i.name} ({i.qty} left)" for i in warehouse.low_stock()]'
+        replace: |2
+              low = sorted(warehouse.low_stock(), key=lambda i: i.qty)
+              return [f"LOW: {i.sku} {i.name} ({i.qty} left)" for i in low]
+    hidden_tests:
+      tests/test_hidden_sorted.py: |
+        from stock.alerts import alert_lines
+        from stock.items import Item
+        from stock.warehouse import Warehouse
+
+        def test_least_first():
+            warehouse = Warehouse()
+            warehouse.add(Item("ABC-1234", "Widget", 4, 5))
+            warehouse.add(Item("XYZ-0001", "Bolt", 1, 10))
+            warehouse.add(Item("QQQ-0002", "Nut", 3, 5))
+            assert [line.split()[1] for line in alert_lines(warehouse)] == [
+                "XYZ-0001", "QQQ-0002", "ABC-1234"]
+
+  - id: h2-refactor-remove-old-csv
+    pair: alerts
+    instruction: "Remove the deprecated old_csv_line function and its test."
+    reference:
+      - path: stock/csvio.py
+        find: |
+
+
+          def old_csv_line(item: Item) -> str:
+              """Deprecated: the semicolon format used before to_csv."""
+              return f"{item.sku};{item.qty}"
+        replace: "\n"
+      - path: tests/test_csv.py
+        find: |
+
+
+          def test_old_csv_line():
+              assert old_csv_line(Item("ABC-1234", "Widget", 3, 5)) == "ABC-1234;3"
+        replace: "\n"
+      - path: tests/test_csv.py
+        find: "from stock.csvio import old_csv_line, parse_csv, to_csv"
+        replace: "from stock.csvio import parse_csv, to_csv"
+    hidden_tests:
+      tests/test_hidden_old_csv.py: |
+        import stock.csvio as csvio
+
+        def test_gone():
+            assert not hasattr(csvio, "old_csv_line")
+            assert hasattr(csvio, "to_csv")
+    expect_absent_in_repo: ["old_csv_line"]
+
+  - id: h2-feature-csv-header
+    pair: csv
+    instruction: "to_csv should start with the header line 'sku,name,qty,reorder_level', and parse_csv should skip that header when it is there."
+    reference:
+      - path: stock/csvio.py
+        find: |2
+              for line in text.strip().splitlines():
+                  sku, name, qty, level = line.split(",")
+        replace: |2
+              for line in text.strip().splitlines():
+                  if line == "sku,name,qty,reorder_level":
+                      continue
+                  sku, name, qty, level = line.split(",")
+      - path: stock/csvio.py
+        find: '    return "\n".join(f"{i.sku},{i.name},{i.qty},{i.reorder_level}" for i in items) + "\n"'
+        replace: |2
+              rows = [f"{i.sku},{i.name},{i.qty},{i.reorder_level}" for i in items]
+              return "\n".join(["sku,name,qty,reorder_level", *rows]) + "\n"
+      - path: tests/test_csv.py
+        find: '    assert to_csv([Item("ABC-1234", "Widget", 3, 5)]) == "ABC-1234,Widget,3,5\n"'
+        replace: '    assert to_csv([Item("ABC-1234", "Widget", 3, 5)]) == "sku,name,qty,reorder_level\nABC-1234,Widget,3,5\n"'
+    hidden_tests:
+      tests/test_hidden_header.py: |
+        from stock.csvio import parse_csv, to_csv
+        from stock.items import Item
+
+        def test_header():
+            text = to_csv([Item("ABC-1234", "Widget", 3, 5)])
+            assert text.splitlines()[0] == "sku,name,qty,reorder_level"
+            assert parse_csv(text) == [Item("ABC-1234", "Widget", 3, 5)]
+            assert parse_csv("ABC-1234,Widget,3,5\n") == [Item("ABC-1234", "Widget", 3, 5)]
+
+  - id: h2-fix-csv-blank-lines
+    pair: csv
+    instruction: "parse_csv crashes with ValueError on files that have blank lines between rows. Blank lines should be skipped."
+    reference:
+      - path: stock/csvio.py
+        find: |2
+              for line in text.strip().splitlines():
+                  sku, name, qty, level = line.split(",")
+        replace: |2
+              for line in text.strip().splitlines():
+                  if not line.strip():
+                      continue
+                  sku, name, qty, level = line.split(",")
+    hidden_tests:
+      tests/test_hidden_blank.py: |
+        from stock.csvio import parse_csv
+        from stock.items import Item
+
+        def test_blank_lines():
+            text = "ABC-1234,Widget,3,5\n\n   \nXYZ-0001,Bolt,40,10\n"
+            assert parse_csv(text) == [Item("ABC-1234", "Widget", 3, 5), Item("XYZ-0001", "Bolt", 40, 10)]

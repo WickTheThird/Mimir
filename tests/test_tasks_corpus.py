@@ -2,17 +2,17 @@
 
 import pytest
 
-from mimir.eval.tasks import HELDOUT, apply_edits, build_project, grade, load_tasks
+from mimir.eval.tasks import HELDOUT, HELDOUT2, apply_edits, build_project, grade, load_tasks
 
 MAIN = load_tasks()
-TASKS = MAIN + load_tasks(HELDOUT)
+TASKS = MAIN + load_tasks(HELDOUT) + load_tasks(HELDOUT2)
 
 
 def test_the_corpus_is_large_enough_and_every_pair_has_two_sides():
     assert len(MAIN) >= 20
     sides: dict[str, int] = {}
     for t in TASKS:
-        assert t.project in ("invoicing", "booking")
+        assert t.project in ("invoicing", "booking", "stock")
         sides[(t.project, t.pair)] = sides.get((t.project, t.pair), 0) + 1
     assert all(n == 2 for n in sides.values()), sides
 
