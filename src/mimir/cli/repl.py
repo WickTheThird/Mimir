@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import signal
+import subprocess
 from pathlib import Path
 from typing import Any
 
@@ -17,6 +18,8 @@ from rich.table import Table
 from rich.text import Text
 
 from mimir import __version__
+from mimir.api.assistant import RULES, rule_intent
+from mimir.api.change import task_name
 from mimir.cli import render
 from mimir.cli.approvals import attach_cli_approvals
 from mimir.cli.coding import (
@@ -33,11 +36,14 @@ from mimir.logging import configure_logging, get_logger
 from mimir.models.state import EnvironmentContext, InvestigationState
 from mimir.skills.installed import discover as discover_installed_skills
 from mimir.skills.registry import get_skill_registry
+from mimir.tools.repo import get_repository_directory
 
 log = get_logger(__name__)
 
 _LAST_VIEW: dict[str, Any] = {}
 """The view /why reports on, so it survives leaving a mode."""
+
+LIVE = RULES[0][1]
 
 SLASH_COMMANDS = {
     "/help": "show this help",
@@ -173,7 +179,7 @@ async def run_repl(console: Console) -> None:
         if not line:
             continue
 
-        if line.startswith("/"):
+        if line.startswith("/") and not _names_a_skill(line, runner):
             action = _handle_slash(console, line, environment, state, coding, runner)
             if action == "quit":
                 break
@@ -199,7 +205,22 @@ async def run_repl(console: Console) -> None:
             await _run_interruptibly(coding.turn(line))
             continue
 
-        # An instruction whose target the operator already named is carried out
+        intent = rule_intent(line, state is not None)
+        if intent == "continue":
+            profile = getattr(runner, "operator_profile", None) or {}
+            console.print(Markdown(continuation(profile, Path.cwd())))
+            continue
+        repo = _checkout_repo(runner) if intent == "change" and not LIVE.search(line) else None
+        if repo is not None:
+            try:
+                coding = start_coding_session(console, runner, task_name(line), repo)
+            except Exception as exc:  # noqa: BLE001
+                console.print(Text(str(exc), style="yellow"))
+                continue
+            _LAST_VIEW["view"] = coding
+            await _run_interruptibly(coding.turn(line))
+            continue
+
         if triage(line).kind is Triage.DIRECT:
             if ops is None:
                 ops = start_ops_view(console, runner, environment)
@@ -215,10 +236,26 @@ async def run_repl(console: Console) -> None:
     console.print(Text("bye", style="dim"))
 
 
+def _names_a_skill(line: str, runner: Any) -> bool:
+    """A slash word that is an installed skill is a request that uses it, not a command."""
+    word = line.split(maxsplit=1)[0][1:]
+    return any(s.name == word for s in getattr(runner, "installed_skills", None) or [])
+
+
+def _checkout_repo(runner: Any) -> str | None:
+    """The git checkout the operator is standing in, made addressable by its folder name."""
+    out = subprocess.run(["git", "-C", str(Path.cwd()), "rev-parse", "--show-toplevel"],
+                         capture_output=True, text=True, check=False)
+    if out.returncode != 0 or not out.stdout.strip():
+        return None
+    root = Path(out.stdout.strip())
+    directory = get_repository_directory(runner.settings)
+    directory.register_session(root.name, root, "the current checkout")
+    return root.name
+
+
 def _close_coding(coding: AgentView, settings: Any) -> None:
     """Stop addressing the worktree by name; leave the worktree itself alone."""
-    from mimir.tools.repo import get_repository_directory
-
     get_repository_directory(settings).forget_session(f"{coding.task}-worktree")
 
 

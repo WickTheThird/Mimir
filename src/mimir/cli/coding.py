@@ -21,9 +21,10 @@ from mimir.agent.events import AgentEvent, AgentEventType, TimelineEntry
 from mimir.agent.loop import format_arguments
 from mimir.agent.procedure import describe_stage, run_procedure
 from mimir.api.change import decider_for, diff_of, is_change_request
-from mimir.knowledge.sweep import brief
+from mimir.knowledge.sweep import INSTRUCTION_FILES, brief
 from mimir.llm.base import LLMMessage
 from mimir.logging import get_logger
+from mimir.redaction import redact
 from mimir.tools.base import ToolResult
 
 log = get_logger(__name__)
@@ -518,8 +519,19 @@ def _glossary(settings: Any) -> Any:
 def _bind_operator(agent: Any, runner: Any, root: Path) -> None:
     """What the startup sweep learned about the operator, for this repository."""
     profile = getattr(runner, "operator_profile", None) or {}
-    agent.context = brief(profile, root) if profile else ""
+    parts = [project_instructions(root), brief(profile, root) if profile else ""]
+    agent.context = "\n\n".join(p for p in parts if p)
     agent.installed = list(getattr(runner, "installed_skills", None) or [])
+
+
+def project_instructions(root: Path, limit: int = 4000) -> str:
+    """The repository's own instruction file, read the way other agents read it."""
+    for name in INSTRUCTION_FILES:
+        path = Path(root) / name
+        if path.is_file():
+            text = redact(path.read_text(encoding="utf-8", errors="replace"))[:limit]
+            return f"Project instructions ({name}):\n{text}"
+    return ""
 
 
 def start_ops_view(console: Console, runner: Any, environment: Any) -> AgentView:

@@ -74,3 +74,37 @@ self-test proves each one is solvable and that doing nothing fails.
 mimir bench --mode procedure
 mimir bench --mode loop --model qwen2.5:7b --out results.json
 ```
+
+## Results
+
+Measured 2026-10-29 and 30 on the laptop: `qwen3-coder:30b` and `qwen2.5:7b`.
+
+| | procedure 30B | procedure 7B | free loop 30B | free loop 7B |
+|---|---|---|---|---|
+| main set, 20 tasks, 3 runs | 20, 20, 20 | 17, 17, 17 | 8, 8, 8 | 1, 1, 1 |
+| main set, pair consistency | 1.0 | 0.7 | 0.1 | 0.0 |
+| main set, seconds per run | ~160 | ~180 | ~600 | ~630 |
+| held-out set 1, 10 tasks, 1 run | 8 | 4 | 4 | 1 |
+| held-out set 2, 10 tasks, 1 run | 6 | 7 | 4 | 0 |
+
+How to read it:
+
+- The main set was used to build the procedure, so its numbers are an upper
+  bound. The held-out sets are the honest ones.
+- Each held-out set was written and committed before any model ran on it,
+  and run once. After a set was run its failures were diagnosed and the
+  generic causes fixed (locating by file name, missing imports, a probe
+  that ignores the task's values, a failing probe not vetoing the decider,
+  pasted duplicate definitions). A set is spent once it has been looked at;
+  the next claim needs a third.
+- On every set the procedure beats the free loop on the same model. On the
+  held-out sets the 7B with the procedure matches or beats the 30B without
+  it.
+- The remaining failures are mostly the model: a misread requirement
+  (whitespace-only lines as blank, a currency fallback), or no valid edit at
+  all for a regex.
+
+The free loop also showed why it cannot be trusted with tests: it chose a
+Rust test command in a Python repository and, with `HOME` set to the
+worktree, installed a Rust toolchain into the change. Test processes now
+get a home beside the worktree (`home_for`).
