@@ -19,6 +19,8 @@ from mimir.api.agent_mode import _overview as overview
 from mimir.api.change import Change, change_markdown, is_change_request, make_change
 from mimir.decide import Choice, build_decider, decide_async
 from mimir.decide.local import LocalDecider
+from mimir.investigate.claims import Investigation
+from mimir.investigate.run import investigate as investigate_code
 from mimir.knowledge.operator import OPERATOR
 from mimir.knowledge.sweep import brief, continuation
 from mimir.llm.base import GenerationOptions, LLMMessage, ModelError
@@ -42,8 +44,8 @@ from mimir.verify.grounding import check as grounding
 log = get_logger(__name__)
 
 INTENTS: tuple[str, ...] = (
-    "locate", "trace", "explain", "gap", "scope", "change", "live", "draft", "revise", "continue",
-    "chat",
+    "locate", "trace", "explain", "gap", "scope", "investigate", "change", "live", "draft",
+    "revise", "continue", "chat",
 )
 INTENT_HELP = {
     "locate": "where something is in the code",
@@ -52,6 +54,7 @@ INTENT_HELP = {
     "gap": "whether we support or implement something",
     "scope": "what it would take to build or change something",
     "change": "make a change to the code: fix a bug, add, rename or remove something",
+    "investigate": "investigate a ticket or request against the code: what exists, what it assumes",
     "live": "what is running or failing in the clusters right now",
     "draft": "write a reply or message for someone",
     "revise": "change, shorten, or double-check the previous answer",
@@ -82,6 +85,7 @@ class Turn:
     cited: list[str] = field(default_factory=list)
     steps: int = 0
     change: Change | None = None
+    investigation: Investigation | None = None
 
 
 
@@ -102,6 +106,9 @@ REVISE = _R(r"^\s*(?:(?:ok|okay|so|well|and|alright),?\s+)?(make (it|the reply|t
             r"are you (sure|100|certain)|so (then )?what (exactly )?should|(ok|okay|so),? (then|and)|"
             r"or (we|i) could|(well|but) (he|she|they|we|i) (can|could)|you say)")
 LOCATE = _R(r"\b(where|which files?|in what files?|find)\b")
+INVESTIGATE = _R(r"^\s*(?:please\s+)?(?:investigate|look into|dig into|check whether|verify (?:that|whether)|"
+                 r"ticket\b|[A-Z]{2,6}-\d{2,6}\b)|\b(?:investigate|dig into) (?:this|the) (?:ticket|request)\b")
+TICKET = re.compile(r"\b[A-Z]{2,6}-\d{2,6}\b|\b(?:ticket|acceptance criteria)\b")
 CONTINUE = _R(r"^\s*(?:ok\s+|so\s+|hey\s+)?(?:where (?:were|did) we(?: leave off)?|"
               r"where did i leave off|what was i (?:doing|working on)|pick up where|catch me up|"
               r"remind me where|what(?:'s| is) still open)")
@@ -124,6 +131,8 @@ def rule_intent(question: str, has_history: bool, *, regions: tuple[str, ...] = 
         return "revise"
     if re.search(r"\bwhat (exactly )?is there (for (us|me) )?to ?do\b", q, re.I):
         return "scope"
+    if INVESTIGATE.search(q) or (len(q) > 350 and TICKET.search(q)):
+        return "investigate"
     if is_change_request(q) and not RULES[1][1].search(q):
         return "change"
     for intent, rx in RULES:
@@ -241,6 +250,36 @@ async def gather(turn: Turn, runner: Any, settings: Any) -> AsyncIterator[Part]:
     if turn.intent == "change":
         async for part in _change(turn, runner):
             yield part
+    if turn.intent == "investigate":
+        async for part in _investigate(turn, runner):
+            yield part
+
+
+async def _investigate(turn: Turn, runner: Any) -> AsyncIterator[Part]:
+    """A ticket or request checked against the code: checks by code, readers in parallel."""
+    known = {r.name: r.root for r in get_repository_directory(runner.settings).all()}
+    queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+    work = asyncio.create_task(
+        investigate_code(turn.question, known, router=runner.router, listener=queue.put_nowait))
+    while not (work.done() and queue.empty()):
+        with contextlib.suppress(TimeoutError):
+            entry = await asyncio.wait_for(queue.get(), 0.5)
+            yield Part("progress", describe_investigation_stage(entry))
+    turn.investigation = work.result()
+    turn.steps += len(turn.investigation.stages)
+
+
+def describe_investigation_stage(entry: dict[str, Any]) -> str:
+    name = entry.get("stage")
+    if name == "plan":
+        return f"Planned {len(entry.get('checks', []))} checks"
+    if name == "scope":
+        return "Reading " + (", ".join(entry.get("repos", [])) or "no repository")
+    if name == "checks":
+        return f"Ran {entry.get('ran', 0)} checks: {entry.get('holds', 0)} hold, {entry.get('absent', 0)} absent"
+    if name == "read":
+        return f"{entry.get('readers', 0)} readers found {entry.get('facts', 0)} facts"
+    return "Writing the overview"
 
 
 async def _change(turn: Turn, runner: Any) -> AsyncIterator[Part]:
@@ -457,6 +496,10 @@ async def _respond(messages: list[Any], runner: Any, settings: Any) -> AsyncIter
     if turn.intent == "continue":
         took = f"*Worked for {time.time() - started:.0f}s*"
         yield Part("answer", f"{took}\n\n{_continuation(turn, runner)}")
+        return
+    if turn.investigation is not None:
+        took = f"*Worked for {time.time() - started:.0f}s*"
+        yield Part("answer", f"{took}\n\n{turn.investigation.markdown()}")
         return
     if turn.change is not None:
         yield Part("answer", f"*Worked for {time.time() - started:.0f}s*\n\n{change_markdown(turn.change)}")

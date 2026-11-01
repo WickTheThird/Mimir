@@ -62,7 +62,7 @@ REMOVE = re.compile(
 IDENT = re.compile(
     r"`([A-Za-z_]\w*)`|\b([A-Za-z_][A-Za-z0-9]*(?:_[A-Za-z0-9]+)+)\b"
     r"|\b([A-Z][a-z0-9]+(?:[A-Z][a-z0-9]*)+)\b|\b([a-z]+(?:[A-Z][a-z0-9]*)+)\b"
-    r"|\b([a-z_]\w*)\("
+    r"|\b([a-z_]\w*)\(|\b([A-Z][A-Z0-9]{4,})\b"
 )
 KNOWN = frozenset(dir(builtins)) | frozenset(keyword.kwlist)
 STOP = frozenset(
@@ -386,7 +386,7 @@ KEYWORDS = (
 )
 
 
-def _defines(text: str, word: str) -> bool:
+def defines(text: str, word: str) -> bool:
     name = re.escape(word)
     keyword_form = rf"{MODIFIERS}{KEYWORDS}\s+{name}\b"
     method_form = rf"^\s*func\s*\([^)]*\)\s*{name}\b"
@@ -541,7 +541,7 @@ def locate(root: Path, instruction: str, baseline: TestRun) -> Located:
             if written_as_code(instruction, word):
                 new_names.append(word)
             continue
-        defined = {p for p, _, text in hits if _defines(text, word)}
+        defined = {p for p, _, text in hits if defines(text, word)}
         for path in defined:
             credit(path, 4, f"defines {word}")
         for path in {p for p, _, _ in hits} - defined:
@@ -572,7 +572,7 @@ def locate(root: Path, instruction: str, baseline: TestRun) -> Located:
                     credit(module, 2, f"imported by failing {test_path}")
             for word in set(re.findall(r"\b([A-Za-z_]\w{2,})\(", source)) - KNOWN:
                 for path, _, text in _grep_word(root, word):
-                    if not is_test(path) and _defines(text, word):
+                    if not is_test(path) and defines(text, word):
                         credit(path, 3, f"defines {word}, called by the failing test")
     for test_path in {p for p in score if is_test(p)}:
         score.pop(test_path, None)
@@ -610,7 +610,8 @@ def identifiers(text: str) -> list[str]:
     found = []
     for match in IDENT.finditer(QUOTED.sub(" ", text)):
         word = next(g for g in match.groups() if g)
-        if len(word) >= 3 and word not in KNOWN and not word.isupper():
+        shouted = word.isupper() and "_" not in word and len(word) < 5
+        if len(word) >= 3 and word not in KNOWN and not shouted:
             found.append(word)
     return list(dict.fromkeys(found))
 
@@ -750,7 +751,7 @@ def _without_named_import(text: str, name: str) -> str:
 
 def remove_definition(root: Path, name: str, with_tests: bool) -> tuple[list[str], str]:
     changed: list[str] = []
-    for path in sorted({p for p, _, text in _grep_word(root, name) if _defines(text, name)}):
+    for path in sorted({p for p, _, text in _grep_word(root, name) if defines(text, name)}):
         if language_of(path) is None or is_test(path):
             continue
         text = (root / path).read_text(encoding="utf-8")
@@ -1213,7 +1214,7 @@ def named_definitions(root: Path, instruction: str) -> list[tuple[str, str]]:
     found = []
     for word in sorted(names):
         for path, _, text in _grep_word(root, word):
-            if language_of(path) and not is_test(path) and _defines(text, word):
+            if language_of(path) and not is_test(path) and defines(text, word):
                 found.append((path, word))
     return list(dict.fromkeys(found))
 
@@ -1270,7 +1271,7 @@ def example_test(root: Path, instruction: str) -> Path | None:
             (
                 p
                 for p, _, text in _grep_word(root, name)
-                if p.endswith(".py") and not is_test(p) and _defines(text, name)
+                if p.endswith(".py") and not is_test(p) and defines(text, name)
             ),
             None,
         )
@@ -1418,7 +1419,7 @@ def add_missing_imports(root: Path, changed: list[str]) -> list[str]:
                     if p.endswith(".py")
                     and p != path
                     and not is_test(p)
-                    and _defines(line, name)
+                    and defines(line, name)
                     and not line.startswith((" ", "\t"))
                 }
             )
@@ -1446,7 +1447,7 @@ def changed_paths(root: Path) -> list[str]:
 
 
 def _undefined(root: Path, names: list[str]) -> list[str]:
-    return [n for n in names if not any(_defines(text, n) for _, _, text in _grep_word(root, n))]
+    return [n for n in names if not any(defines(text, n) for _, _, text in _grep_word(root, n))]
 
 
 def with_extra_test(command: str, path: Path) -> str:

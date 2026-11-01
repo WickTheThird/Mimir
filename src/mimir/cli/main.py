@@ -19,12 +19,15 @@ from mimir import __version__
 from mimir.cli import render
 from mimir.cli.approvals import attach_cli_approvals
 from mimir.config import get_settings, reset_settings_cache
+from mimir.eval import investigations as investigation_bench
 from mimir.eval import tasks as coding_tasks
 from mimir.graph.runner import EventType, InvestigationRunner, RunEvent
+from mimir.investigate.run import investigate as investigate_code
 from mimir.knowledge import sweep as operator_sweep
 from mimir.logging import configure_logging
 from mimir.models.state import EnvironmentContext, InvestigationState
 from mimir.skills import installed as installed_skills
+from mimir.tools.repo import get_repository_directory
 
 app = typer.Typer(
     name="mimir",
@@ -326,6 +329,62 @@ def calibrate(
     report = _calibrate(samples_from(results, sessions))
     console.print(f"[dim]{len(results)} scored cases across {len(run_ids)} run(s)[/dim]")
     console.print(render(report))
+
+
+@app.command()
+def dig(
+    question: str = typer.Argument(..., help="The request, ticket text or question."),
+    fetch: bool = typer.Option(False, "--fetch", help="Fetch each repository's remote first."),
+    readers: int = typer.Option(4, "--readers", help="Reader agents to run in parallel."),
+    as_json: bool = typer.Option(False, "--json", help="Print the claims as JSON."),
+) -> None:
+    """Investigate code the way an engineer does: checks run by code, every claim cited."""
+    runner = _build_runner(quiet=True)
+    known = {r.name: r.root for r in get_repository_directory(runner.settings).all()}
+
+    def show_stage(entry: dict[str, Any]) -> None:
+        detail = {k: v for k, v in entry.items() if k not in ("stage", "seconds")}
+        console.print(Text(f"{entry['stage']} {entry['seconds']}s {detail}", style="dim"))
+
+    result = _run(investigate_code(question, known, router=runner.router, fetch=fetch,
+                                   readers=readers, listener=show_stage))
+    if as_json:
+        console.print_json(json.dumps(result.as_dict(), default=str))
+    else:
+        console.print(Markdown(result.markdown()))
+
+
+@app.command("bench-dig")
+def bench_dig(
+    model: str = typer.Option("", "--model", help="Run planning and summaries on this model."),
+    rules_only: bool = typer.Option(False, "--rules-only", help="No model at all."),
+    out: Path | None = typer.Option(None, "--out", help="Write results as JSON here."),
+) -> None:
+    """Run the investigation benchmark and grade each case by the claims it establishes."""
+    settings = get_settings()
+    for profile in settings.models.profiles.values():
+        if model and profile.alias != "embed":
+            profile.model = model
+    runner = _build_runner(quiet=True)
+    names, cases = investigation_bench.load()
+    base = settings.home / "bench-dig"
+    known = investigation_bench.build_repos(names, base)
+    used = model or settings.models.profiles[settings.models.routing.default].model
+    results: list[Any] = []
+
+    async def go() -> None:
+        for case in cases:
+            result = await investigation_bench.run_case(
+                case, known, None if rules_only else runner.router)
+            results.append(result)
+            mark = "[green]pass[/green]" if result["passed"] else "[red]FAIL[/red]"
+            console.print(f"{mark} {case.id} {result['seconds']}s {'; '.join(result['failures'])}")
+            if out:
+                out.write_text(investigation_bench.to_json(results, used), encoding="utf-8")
+
+    _run(go())
+    console.print(f"{sum(r['passed'] for r in results)}/{len(results)} passed on "
+                  f"{'rules only' if rules_only else used}")
 
 
 @app.command()

@@ -1,0 +1,59 @@
+repos: [invoicing, ledger, booking, stock, shop, accounts, old-invoicing]
+cases:
+  - id: inv-missing-lookup-table
+    question: "Make InvoiceStore.list_by_customer case-insensitive, reusing the existing customer_index lookup table."
+    expect:
+      - {check: symbol, about: list_by_customer, verdict: holds, cites: invoicing/store.py}
+      - {check: symbol, about: customer_index, verdict: absent, contradicts: true}
+
+  - id: go-missing-field
+    question: "Use the existing Store.Limit field for pagination in ByCustomer."
+    expect:
+      - {check: symbol, about: ByCustomer, verdict: holds, cites: store/store.go}
+      - {check: field, about: Limit, verdict: absent, contradicts: true}
+
+  - id: booking-missing-repository
+    question: "Persist bookings from Calendar.add through the existing BookingRepository."
+    expect:
+      - {check: field, about: add, verdict: holds, cites: booking/calendar.py}
+      - {check: symbol, about: BookingRepository, verdict: absent, contradicts: true}
+
+  - id: accounts-route-and-filter
+    question: "Add a status filter to the existing GET /v1/accounts/{account_id}/payments route and keep its current page size PAGE_SIZE."
+    expect:
+      - {check: literal, about: "/v1/accounts/{account_id}/payments", verdict: holds, cites: accounts/routes.py}
+      - {check: symbol, about: PAGE_SIZE, verdict: holds, cites: accounts/payments.py}
+
+  - id: accounts-index-holds
+    question: "Listing payments by account and date must stay index-backed: check the payments table (account_id, created_at)."
+    expect:
+      - {check: index, about: payments, verdict: holds, cites: migrations/001_init.sql}
+
+  - id: accounts-index-missing
+    question: "Add a lookup by amount on the payments table (amount_minor, status) using the existing index."
+    expect:
+      - {check: index, about: payments, verdict: differs, contradicts: true}
+
+  - id: shop-missing-method
+    question: "Cart.remove already exists; make it return the removed line instead of nothing."
+    expect:
+      - {check: field, about: remove, verdict: absent, contradicts: true}
+
+  - id: deprecated-repo
+    question: "Fix VAT rounding in old-invoicing by reusing vat_for."
+    expect:
+      - {check: repo, about: old-invoicing, verdict: differs}
+      - {check: symbol, about: vat_for, verdict: holds, cites: invoicing/tax.py, repo: invoicing}
+    forbid:
+      - {check: symbol, about: vat_for, repo: old-invoicing}
+
+  - id: cross-repo-precedent
+    question: "Which projects already keep a SYMBOLS map for currency symbols that we could reuse?"
+    expect:
+      - {check: symbol, about: SYMBOLS, verdict: holds, cites: invoicing/money.py}
+      - {check: symbol, about: SYMBOLS, verdict: holds, cites: src/money.ts}
+
+  - id: stock-config-holds
+    question: "Raise the existing CASE_SIZE setting from 12 to 6 for reorders."
+    expect:
+      - {check: symbol, about: CASE_SIZE, verdict: holds, cites: stock/config.py}

@@ -114,3 +114,22 @@ async def test_a_change_request_from_warp_is_made_in_a_worktree_and_answered(set
         == ""
     )
     reset_repository_directory()
+
+
+@pytest.mark.parametrize(
+    ("text", "kind"),
+    [
+        ("MSG-2576: bound the opt-out list endpoint", "investigate"),
+        ("investigate why ByCustomer is slow", "investigate"),
+        ("look into the payments index before we change it", "investigate"),
+        ("fix the VAT bug", "change"),
+        ("where is vat_for defined", "locate"),
+    ],
+)
+def test_investigation_requests_have_their_own_kind(text, kind):
+    assert rule_intent(text, False) == kind
+
+
+def test_a_long_thread_asking_what_to_reply_is_not_an_investigation():
+    thread = "Here is the whole thread from Slack about the migration. " * 8
+    assert rule_intent(thread + " what should i reply to him", False) != "investigate"
