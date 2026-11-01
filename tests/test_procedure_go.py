@@ -1,5 +1,6 @@
 """The coding procedure on Go: located, edited by symbol, checked, tidied and graded like Python."""
 
+import json
 import sys
 
 import pytest
@@ -7,17 +8,19 @@ import pytest
 from mimir.agent.procedure import (
     apply_symbol_changes,
     drop_noise,
+    file_of_test,
     locate,
+    probe_go,
     remove_definition,
     rename_everywhere,
     run_suite,
     symbol_targets,
     syntax_errors,
-    file_of_test,
     tidy_go,
     tracked_files,
 )
 from mimir.eval.tasks import GO, build_project, grade, load_tasks
+from mimir.llm.base import ChatResponse
 
 TASKS = {t.id: t for t in load_tasks(GO)}
 PYTHON = sys.executable
@@ -104,3 +107,49 @@ def test_a_cosmetic_go_edit_is_undone(tmp_path):
     target.write_text(original.replace("// FormatMinor renders", "// FormatMinor shows"))
     assert drop_noise(root, ["money/money.go"], {}) == []
     assert target.read_text() == original
+
+
+class Probe:
+    def __init__(self, test):
+        self.test = test
+
+    async def chat(self, messages, options=None, **kwargs):
+        return ChatResponse(content=json.dumps({"test": self.test}))
+
+
+GO_PROBE = """package report
+
+import (
+\t"testing"
+
+\t"example.com/ledger/store"
+)
+
+func TestMimirProbe(t *testing.T) {
+\ts := store.New()
+\t_ = s.Add(store.Invoice{Number: "INV-2026-001", Customer: "Acme", Minor: 100})
+\tgot := Summary(s, "Acme")
+\tif got[len(got)-1] != "Invoices 2" {
+\t\tt.Fatalf("got %v", got)
+\t}
+}
+"""
+
+
+async def test_a_go_probe_runs_in_the_package_and_leaves_nothing_behind(tmp_path):
+    task = TASKS["go-feature-summary-count"]
+    root = project(task.id, tmp_path)
+    located = locate(root, task.instruction, run_suite(root, task.test_command, PYTHON))
+    assert await probe_go(Probe(GO_PROBE), root, task.instruction, located, PYTHON) is False
+    assert not (root / "report" / "mimir_probe_test.go").exists()
+    vague = GO_PROBE.replace('"Invoices 2"', '"Total €1.00"')
+    assert await probe_go(Probe(vague), root, task.instruction, located, PYTHON) is None
+
+
+def test_a_build_that_fails_counts_as_failing(tmp_path):
+    root = project("go-fix-next-year", tmp_path)
+    target = root / "numbering/numbering.go"
+    target.write_text(target.read_text().replace("highest := 0", "highest := undefinedName"))
+    run = run_suite(root, "go test ./...", PYTHON)
+    assert run.passed is False
+    assert "build:example.com/ledger/numbering" in run.failing

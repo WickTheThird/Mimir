@@ -48,6 +48,7 @@ FRAME = re.compile(
     r'File "([^"]+)", line (\d+)|(?<![\w/.-])([\w./-]+\.(?:py|go|ts|tsx|js|rb|rs)):(\d+)'
 )
 PATH_WORD = re.compile(r"(?<![\w/.-])([\w/.-]+\.(?:py|go|ts|tsx|js|rb|rs|java|kt))\b")
+BUILD_FAILED = re.compile(r"^FAIL\s+(\S+)\s+\[(?:build|setup) failed\]", re.M)
 FAILED = re.compile(
     r"^(?:FAILED|ERROR) (\S+)|^\s*--- FAIL: (\S+)|^test (\S+) \.\.\. FAILED|^not ok \d+ - (.+)$",
     re.M,
@@ -282,6 +283,10 @@ def run_suite(root: Path, command: str, python: str, timeout: int = 600) -> Test
     output = (proc.stdout or "") + (proc.stderr or "")
     failing = sorted({next(g for g in groups if g) for groups in FAILED.findall(output)})
     passed = None if proc.returncode in (4, 5, 127) else proc.returncode == 0
+    if passed is False:
+        failing += [f"build:{pkg}" for pkg in BUILD_FAILED.findall(output)]
+        if not failing:
+            failing = ["(the run failed before any test reported)"]
     return TestRun(passed, failing, output, cmd, round(time.time() - started, 1))
 
 
@@ -1455,8 +1460,7 @@ async def probe_test(
     except SyntaxError:
         return None
     tests = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name.startswith("test")]
-    given = [a or b for a, b in re.findall(r"'([^']{2,})'|\"([^\"]{2,})\"", instruction)]
-    given += re.findall(r"(?<![\w.])\d+(?:\.\d+)?(?![\w.])", instruction)
+    given = _given_values(instruction)
     if given and not any(value in source for value in given):
         return None
     defined = {name for p in located.editable for name, _, _ in symbols_of(root, p)}
@@ -1477,6 +1481,67 @@ async def probe_test(
     if run.passed:
         return True
     if run.failing and ("AssertionError" in run.output or "DID NOT RAISE" in run.output):
+        return False
+    return None
+
+
+GO_PROBE_SYSTEM = """You write one Go test that passes only when the task is done.
+
+It goes in the same package as the code shown, so it may call unexported
+names. Name it TestMimirProbe(t *testing.T). Use the standard library only.
+Build any values it needs inline. Assert the behaviour the task asks for,
+using the values the task gives. Reply with JSON:
+{"test": "<the complete _test.go file, package clause included>"}."""
+
+
+def _given_values(instruction: str) -> list[str]:
+    """The values a task spells out: its quoted strings, or failing those its longer numbers."""
+    quoted = [a or b for a, b in re.findall(r"'([^']{2,})'|\"([^\"]{2,})\"", instruction)]
+    if quoted:
+        return quoted
+    return re.findall(r"(?<![\w.])\d{2,}(?:\.\d+)?(?![\w.])", instruction)
+
+
+async def probe_go(
+    router: Any, root: Path, instruction: str, located: Located, python: str
+) -> bool | None:
+    """The same probe for Go: a temporary test in the package, run once and removed."""
+    home = next((p for p in located.editable if p.endswith(".go")), None)
+    if home is None:
+        return None
+    text = (root / home).read_text(encoding="utf-8", errors="replace")
+    package = re.search(r"(?m)^package\s+(\w+)", text)
+    if package is None:
+        return None
+    prompt = f"Task:\n{instruction}\n\nPackage {package.group(1)}, file {home}:\n" + "\n".join(
+        _show(root, p) for p in located.editable if p.endswith(".go")
+    )
+    try:
+        replies = await _ask(router, GO_PROBE_SYSTEM, prompt, PROBE_SCHEMA, "test", 0.0)
+    except (ModelError, ValueError):
+        return None
+    source = replies[0] if replies and isinstance(replies[0], str) else ""
+    if "func TestMimirProbe(" not in source or syntax_problems(source, "go"):
+        return None
+    given = _given_values(instruction)
+    if given and not any(value in source for value in given):
+        return None
+    defined = {d.name.split(".")[-1] for d in syntax_definitions(text, "go")}
+    if not any(re.search(rf"\b{re.escape(name)}\b", source) for name in defined):
+        return None
+    folder = (root / home).parent
+    target = folder / "mimir_probe_test.go"
+    target.write_text(source, encoding="utf-8")
+    try:
+        relative = folder.relative_to(root).as_posix() or "."
+        run = await asyncio.to_thread(
+            run_suite, root, f"go test ./{relative} -run TestMimirProbe -count=1", python
+        )
+    finally:
+        target.unlink(missing_ok=True)
+    if run.passed:
+        return True
+    if "TestMimirProbe" in run.failing and not BUILD_FAILED.search(run.output):
         return False
     return None
 
@@ -1636,11 +1701,11 @@ async def run_procedure(
     probe = None
     if not baseline.failing and report.method == "edit":
         started = time.time()
-        probe = (
-            await probe_test(router, root, instruction, located, python)
-            if "pytest" in command and not located.new_names
-            else None
-        )
+        probe = None
+        if not located.new_names and "pytest" in command:
+            probe = await probe_test(router, root, instruction, located, python)
+        elif not located.new_names and command.startswith("go test"):
+            probe = await probe_go(router, root, instruction, located, python)
         done = probe is True or (
             probe is None and await _already_done(decider, instruction, root, located)
         )
