@@ -10,6 +10,7 @@ import itertools
 import json
 import keyword
 import re
+import shutil
 import subprocess
 import symtable
 import sys
@@ -20,6 +21,10 @@ from dataclasses import dataclass, field, fields
 from pathlib import Path
 from typing import Any
 
+from mimir.agent.syntax import LANGUAGES, fingerprint, language_of
+from mimir.agent.syntax import definitions as syntax_definitions
+from mimir.agent.syntax import errors as syntax_problems
+from mimir.agent.syntax import parse as syntax_parse
 from mimir.decide import Choice, decide_async
 from mimir.llm.base import GenerationOptions, LLMMessage, ModelError
 from mimir.logging import get_logger
@@ -34,7 +39,7 @@ MAX_FILES = 6
 LINE_BUDGET = 700
 WHOLE_FILE_LINES = 260
 EXCERPT_CHARS = 2400
-SOURCE_SUFFIXES = (".py", ".go", ".ts", ".tsx", ".js", ".rb", ".rs", ".java", ".kt")
+SOURCE_SUFFIXES = tuple(s for s in LANGUAGES if s != ".sh")
 
 TEST_PATH = re.compile(
     r"(^|/)(tests?|spec|__tests__)/|(^|/)test_[^/]*$|_test\.\w+$|\.(test|spec)\.\w+$"
@@ -43,7 +48,10 @@ FRAME = re.compile(
     r'File "([^"]+)", line (\d+)|(?<![\w/.-])([\w./-]+\.(?:py|go|ts|tsx|js|rb|rs)):(\d+)'
 )
 PATH_WORD = re.compile(r"(?<![\w/.-])([\w/.-]+\.(?:py|go|ts|tsx|js|rb|rs|java|kt))\b")
-FAILED = re.compile(r"^(?:FAILED|ERROR) (\S+)|^--- FAIL: (\S+)", re.M)
+FAILED = re.compile(
+    r"^(?:FAILED|ERROR) (\S+)|^\s*--- FAIL: (\S+)|^test (\S+) \.\.\. FAILED|^not ok \d+ - (.+)$",
+    re.M,
+)
 RENAME = re.compile(r"\brename\s+`?([A-Za-z_]\w*)`?\s+(?:to|as|into)\s+`?([A-Za-z_]\w*)`?", re.I)
 REMOVE = re.compile(
     r"\b(?:remove|delete|drop)\s+(?:the\s+)?(?:deprecated\s+|unused\s+|old\s+|legacy\s+)?"
@@ -225,12 +233,23 @@ def is_test(path: str) -> bool:
 def detect_test_command(root: Path) -> str:
     if (root / "go.mod").exists():
         return "go test ./..."
+    if (root / "Cargo.toml").exists():
+        return "cargo test -q"
     package = root / "package.json"
     if package.exists() and '"test"' in package.read_text(encoding="utf-8", errors="replace"):
         return "npm test --silent"
     markers = ("pytest.ini", "pyproject.toml", "setup.cfg", "tox.ini", "conftest.py")
     if any((root / m).exists() for m in markers) or (root / "tests").is_dir():
         return "python -m pytest -q -p no:cacheprovider"
+    if (root / "pom.xml").exists():
+        return "mvn -q test"
+    if (root / "build.gradle").exists() or (root / "build.gradle.kts").exists():
+        return "gradle test -q"
+    if (root / "Package.swift").exists():
+        return "swift test"
+    makefile = root / "Makefile"
+    if makefile.exists() and re.search(r"(?m)^test:", makefile.read_text(errors="replace")):
+        return "make test"
     return ""
 
 
@@ -261,7 +280,7 @@ def run_suite(root: Path, command: str, python: str, timeout: int = 600) -> Test
     except subprocess.TimeoutExpired:
         return TestRun(None, [], f"tests exceeded {timeout}s", cmd, round(time.time() - started, 1))
     output = (proc.stdout or "") + (proc.stderr or "")
-    failing = sorted({a or b for a, b in FAILED.findall(output)})
+    failing = sorted({next(g for g in groups if g) for groups in FAILED.findall(output)})
     passed = None if proc.returncode in (4, 5, 127) else proc.returncode == 0
     return TestRun(passed, failing, output, cmd, round(time.time() - started, 1))
 
@@ -351,13 +370,38 @@ def _grep_word(root: Path, word: str) -> list[tuple[str, int, str]]:
     return hits
 
 
+MODIFIERS = (
+    r"^\s*(?:export\s+(?:default\s+)?)?(?:pub(?:\([^)]*\))?\s+)?"
+    r"(?:(?:public|private|protected|static|abstract|final|async|override|open|internal)\s+)*"
+)
+KEYWORDS = (
+    r"(?:async\s+def|def|class|func|type|function|const|let|var|fn|struct|enum|trait"
+    r"|interface|module)"
+)
+
+
 def _defines(text: str, word: str) -> bool:
     name = re.escape(word)
-    keyword_form = (
-        rf"^\s*(?:async\s+def|def|class|func|type|function|const|let|var|fn|struct)\s+{name}\b"
-    )
-    pattern = rf"{keyword_form}|^\s*{name}\s*[:=]"
+    keyword_form = rf"{MODIFIERS}{KEYWORDS}\s+{name}\b"
+    method_form = rf"^\s*func\s*\([^)]*\)\s*{name}\b"
+    pattern = rf"{keyword_form}|{method_form}|^\s*{name}\s*[:=]"
     return bool(re.search(pattern, text))
+
+
+def file_of_test(root: Path, test_id: str, files: set[str]) -> str | None:
+    """The file a failing test lives in, whether the runner names the file or only the test."""
+    path = test_id.partition("::")[0]
+    if path in files:
+        return path
+    name = test_id.split("::")[-1].split("/")[0].split("[")[0].strip()
+    if not re.fullmatch(r"[A-Za-z_]\w*", name):
+        return None
+    for candidate, _, text in _grep_word(root, name):
+        if is_test(candidate) and re.search(
+            rf"\b(?:func|fn|def|function)\s+{re.escape(name)}\b", text
+        ):
+            return candidate
+    return None
 
 
 @dataclass(slots=True)
@@ -368,7 +412,51 @@ class Located:
     new_names: list[str]
 
 
+def _go_module(root: Path) -> str:
+    mod = root / "go.mod"
+    if not mod.exists():
+        return ""
+    found = re.search(r"(?m)^module\s+(\S+)", mod.read_text(errors="replace"))
+    return found.group(1) if found else ""
+
+
 def _imported_modules(root: Path, test_path: str, files: set[str]) -> list[str]:
+    language = language_of(test_path)
+    if language == "go":
+        folder = test_path.rsplit("/", 1)[0] if "/" in test_path else ""
+        found = [
+            f
+            for f in files
+            if f.endswith(".go")
+            and not is_test(f)
+            and (f.rsplit("/", 1)[0] if "/" in f else "") == folder
+            and f != test_path
+        ]
+        module = _go_module(root)
+        text = (root / test_path).read_text(encoding="utf-8", errors="replace")
+        for imported in re.findall(r'"([^"]+)"', text):
+            if module and imported.startswith(module + "/"):
+                package = imported[len(module) + 1 :]
+                found += [
+                    f
+                    for f in files
+                    if f.endswith(".go") and not is_test(f) and f.rsplit("/", 1)[0] == package
+                ]
+        return list(dict.fromkeys(found))
+    if language in ("typescript", "tsx", "javascript"):
+        text = (root / test_path).read_text(encoding="utf-8", errors="replace")
+        base = Path(test_path).parent
+        found = []
+        for imported in re.findall(r"""from\s+['"](\.{1,2}/[^'"]+)['"]""", text):
+            stem = (base / imported).as_posix()
+            stem = str(Path(stem)).replace("\\", "/")
+            for suffix in ("", ".ts", ".tsx", ".js", ".jsx", "/index.ts", "/index.js"):
+                if f"{stem}{suffix}" in files:
+                    found.append(f"{stem}{suffix}")
+                    break
+        return found
+    if language != "python":
+        return []
     try:
         tree = ast.parse((root / test_path).read_text(encoding="utf-8"))
     except (SyntaxError, OSError):
@@ -388,9 +476,19 @@ def _imported_modules(root: Path, test_path: str, files: set[str]) -> list[str]:
     return found
 
 
-def _test_source(root: Path, test_id: str) -> str:
-    path, _, name = test_id.partition("::")
-    name = name.split("[")[0].split("::")[-1]
+def _test_source(root: Path, test_id: str, path: str | None = None) -> str:
+    path = path or test_id.partition("::")[0]
+    name = test_id.split("::")[-1].split("/")[0].split("[")[0].strip()
+    language = language_of(path)
+    if language not in (None, "python"):
+        try:
+            text = (root / path).read_text(encoding="utf-8")
+        except OSError:
+            return ""
+        for d in syntax_definitions(text, language):
+            if d.name == name or d.name.endswith("." + name):
+                return "\n".join(text.splitlines()[d.start - 1 : d.end])
+        return ""
     try:
         text = (root / path).read_text(encoding="utf-8")
         tree = ast.parse(text)
@@ -458,15 +556,15 @@ def locate(root: Path, instruction: str, baseline: TestRun) -> Located:
                 credit(path, 4, f"named {stem}")
     spec: dict[str, str] = {}
     for test_id in baseline.failing[:6]:
-        test_path = test_id.partition("::")[0]
-        source = _test_source(root, test_id)
+        test_path = file_of_test(root, test_id, fileset) or ""
+        source = _test_source(root, test_id, test_path) if test_path else ""
         if source:
             spec[test_id] = source
         if test_path in fileset:
             for module in _imported_modules(root, test_path, fileset):
                 if not is_test(module):
                     credit(module, 2, f"imported by failing {test_path}")
-            for word in set(re.findall(r"\b([a-z_][a-z0-9_]{2,})\(", source)):
+            for word in set(re.findall(r"\b([A-Za-z_]\w{2,})\(", source)) - KNOWN:
                 for path, _, text in _grep_word(root, word):
                     if not is_test(path) and _defines(text, word):
                         credit(path, 3, f"defines {word}, called by the failing test")
@@ -474,7 +572,7 @@ def locate(root: Path, instruction: str, baseline: TestRun) -> Located:
         score.pop(test_path, None)
     leaders = sorted(score, key=lambda p: (-score[p], p))[:2]
     for leader in leaders:
-        if leader.endswith(".py"):
+        if language_of(leader) in ("python", "go", "typescript", "tsx", "javascript"):
             for module in _imported_modules(root, leader, fileset):
                 if not is_test(module) and module != leader:
                     credit(module, 0.5, f"imported by {leader}")
@@ -517,13 +615,20 @@ def _grep_files(root: Path, term: str) -> list[str]:
     return [p for p in out.splitlines() if p.endswith(SOURCE_SUFFIXES)]
 
 
+def rename_pattern(old: str) -> str:
+    """Where a rename applies: the name, and names built from it in the codebase's own style."""
+    escaped = re.escape(old)
+    if "_" in old.strip("_"):
+        return rf"(?<![A-Za-z0-9]){escaped}(?![A-Za-z0-9])"
+    if old[:1].isupper() and any(c.isupper() for c in old[1:]):
+        return rf"(?<![A-Z]){escaped}(?![a-z0-9])"
+    if any(c.isupper() for c in old[1:]):
+        return rf"(?<![A-Za-z0-9]){escaped}(?![a-z0-9])"
+    return rf"\b{escaped}\b"
+
+
 def rename_everywhere(root: Path, old: str, new: str) -> list[str]:
-    distinctive = "_" in old.strip("_") or any(c.isupper() for c in old[1:])
-    pattern = (
-        rf"(?<![A-Za-z0-9]){re.escape(old)}(?![A-Za-z0-9])"
-        if distinctive
-        else rf"\b{re.escape(old)}\b"
-    )
+    pattern = rename_pattern(old)
     changed = []
     for path in sorted(_grep_files(root, old)):
         target = root / path
@@ -567,34 +672,69 @@ def _without_import(text: str, name: str) -> str:
     )
 
 
-def remove_definition(root: Path, name: str, with_tests: bool) -> tuple[list[str], str]:
-    changed: list[str] = []
-    for path in sorted({p for p, _, text in _grep_word(root, name) if _defines(text, name)}):
-        if not path.endswith(".py") or is_test(path):
-            continue
-        text = (root / path).read_text(encoding="utf-8")
+COMMENT_LINE = re.compile(r"^\s*(?://|#|/\*|\*|--)")
+
+
+def _with_comments(lines: list[str], start: int) -> int:
+    while start > 1 and COMMENT_LINE.match(lines[start - 2]) and lines[start - 2].strip():
+        start -= 1
+    return start
+
+
+def _spans_named(text: str, path: str, name: str) -> list[tuple[int, int]]:
+    language = language_of(path)
+    if language == "python":
         span = _definition_span(ast.parse(text), name)
-        if span:
-            (root / path).write_text(_drop_lines(text, *span), encoding="utf-8")
-            changed.append(path)
-    if not changed:
-        return [], f"nothing defines {name} as a Python function or class"
-    for path in sorted({p for p, _, _ in _grep_word(root, name)}):
-        if not is_test(path) or not path.endswith(".py"):
-            continue
-        if not with_tests:
-            continue
-        text = (root / path).read_text(encoding="utf-8")
+        return [span] if span else []
+    lines = text.splitlines()
+    return [
+        (_with_comments(lines, d.start), d.end)
+        for d in syntax_definitions(text, language or "")
+        if d.name == name or d.name.endswith("." + name)
+    ][:1]
+
+
+def _test_spans_using(text: str, path: str, name: str) -> list[tuple[int, int]]:
+    language = language_of(path)
+    word = re.compile(rf"\b{re.escape(name)}\b")
+    if language == "python":
         tree = ast.parse(text)
-        spans = [
+        return [
             (min([n.lineno] + [d.lineno for d in n.decorator_list]), n.end_lineno or n.lineno)
             for n in tree.body
             if isinstance(n, ast.FunctionDef | ast.AsyncFunctionDef)
-            and re.search(rf"\b{re.escape(name)}\b", ast.get_source_segment(text, n) or "")
+            and word.search(ast.get_source_segment(text, n) or "")
         ]
-        for start, end in sorted(spans, reverse=True):
-            text = _drop_lines(text, start, end)
-        text = _without_import(text, name)
+    lines = text.splitlines()
+    return _outermost(
+        [
+            (_with_comments(lines, d.start), d.end)
+            for d in syntax_definitions(text, language or "")
+            if d.kind == "function" and word.search("\n".join(lines[d.start - 1 : d.end]))
+        ]
+    )
+
+
+def remove_definition(root: Path, name: str, with_tests: bool) -> tuple[list[str], str]:
+    changed: list[str] = []
+    for path in sorted({p for p, _, text in _grep_word(root, name) if _defines(text, name)}):
+        if language_of(path) is None or is_test(path):
+            continue
+        text = (root / path).read_text(encoding="utf-8")
+        spans = _spans_named(text, path, name)
+        if spans:
+            (root / path).write_text(_drop_lines(text, *spans[0]), encoding="utf-8")
+            changed.append(path)
+    if not changed:
+        return [], f"nothing defines {name} as a function, method or type"
+    for path in sorted({p for p, _, _ in _grep_word(root, name)}):
+        if not is_test(path) or language_of(path) is None or not with_tests:
+            continue
+        text = (root / path).read_text(encoding="utf-8")
+        for span_start, span_end in sorted(_test_spans_using(text, path, name), reverse=True):
+            text = _drop_lines(text, span_start, span_end)
+        if path.endswith(".py"):
+            text = _without_import(text, name)
         (root / path).write_text(text, encoding="utf-8")
         changed.append(path)
     remaining = sorted({p for p, _, _ in _grep_word(root, name)})
@@ -664,6 +804,15 @@ def clean_path(root: Path, raw: str) -> str:
 
 
 def symbols_of(root: Path, path: str) -> list[tuple[str, int, int]]:
+    language = language_of(path)
+    if language is None:
+        return []
+    if language != "python":
+        try:
+            text = (root / path).read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            return []
+        return [(d.name, d.start, d.end) for d in syntax_definitions(text, language)]
     try:
         tree = ast.parse((root / path).read_text(encoding="utf-8"))
     except (SyntaxError, OSError, UnicodeDecodeError):
@@ -694,7 +843,7 @@ def symbols_of(root: Path, path: str) -> list[tuple[str, int, int]]:
 def symbol_targets(root: Path, editable: list[str]) -> list[str]:
     targets = []
     for path in editable:
-        if path.endswith(".py") and (root / path).exists():
+        if language_of(path) and (root / path).exists():
             targets += [f"{path}::{name}" for name, _, _ in symbols_of(root, path)]
             targets.append(f"{path}::<end>")
     return targets
@@ -792,7 +941,12 @@ def apply_model_edits(
 def syntax_errors(root: Path, paths: list[str]) -> list[str]:
     errors = []
     for path in paths:
-        if not path.endswith(".py") or not (root / path).exists():
+        language = language_of(path)
+        if language is None or not (root / path).exists():
+            continue
+        if language != "python":
+            text = (root / path).read_text(encoding="utf-8", errors="replace")
+            errors += [f"{path} {problem}" for problem in syntax_problems(text, language)]
             continue
         try:
             ast.parse((root / path).read_text(encoding="utf-8"), filename=path)
@@ -939,7 +1093,38 @@ def _span(node: ast.stmt) -> tuple[int, int]:
     return min([node.lineno] + [d.lineno for d in decorators]), node.end_lineno or node.lineno
 
 
-def keep_unchanged_definitions(original: str, updated: str) -> str:
+def _outermost(spans: list[tuple[int, int]]) -> list[tuple[int, int]]:
+    kept: list[tuple[int, int]] = []
+    for start, end in sorted(spans, key=lambda s: (s[0], -s[1])):
+        if not kept or start > kept[-1][1]:
+            kept.append((start, end))
+    return kept
+
+
+def _keep_unchanged_any(original: str, updated: str, language: str) -> str:
+    def whole(text: str) -> str:
+        return fingerprint(syntax_parse(text, language).root_node)
+
+    after = whole(updated)
+    if whole(original) == after:
+        return original
+    old = {d.name: d for d in syntax_definitions(original, language)}
+    old_lines, new_lines = original.splitlines(), updated.splitlines()
+    same = {
+        (d.start, d.end): old[d.name]
+        for d in syntax_definitions(updated, language)
+        if d.name in old and old[d.name].fingerprint == d.fingerprint
+    }
+    for start, end in sorted(_outermost(list(same)), reverse=True):
+        source = same[(start, end)]
+        new_lines[start - 1 : end] = old_lines[source.start - 1 : source.end]
+    merged = "\n".join(new_lines) + ("\n" if updated.endswith("\n") else "")
+    return merged if whole(merged) == after else updated
+
+
+def keep_unchanged_definitions(original: str, updated: str, language: str = "python") -> str:
+    if language != "python":
+        return _keep_unchanged_any(original, updated, language)
     try:
         before, after = ast.parse(original), ast.parse(updated)
     except SyntaxError:
@@ -977,10 +1162,11 @@ def drop_noise(root: Path, changed: list[str], start: dict[str, str | None]) -> 
     for path in changed:
         target = root / path
         original = start[path] if path in start else _head_text(root, path)
-        if original is None or not path.endswith(".py") or not target.exists():
+        language = language_of(path)
+        if original is None or language is None or not target.exists():
             kept.append(path)
             continue
-        merged = keep_unchanged_definitions(original, target.read_text(encoding="utf-8"))
+        merged = keep_unchanged_definitions(original, target.read_text(encoding="utf-8"), language)
         target.write_text(merged, encoding="utf-8")
         if merged != original:
             kept.append(path)
@@ -992,14 +1178,23 @@ def named_definitions(root: Path, instruction: str) -> list[tuple[str, str]]:
     found = []
     for word in sorted(names):
         for path, _, text in _grep_word(root, word):
-            if path.endswith(".py") and not is_test(path) and _defines(text, word):
+            if language_of(path) and not is_test(path) and _defines(text, word):
                 found.append((path, word))
     return list(dict.fromkeys(found))
 
 
-def _segment(text: str | None, name: str) -> str | None:
+def _segment(text: str | None, name: str, language: str = "python") -> str | None:
     if text is None:
         return None
+    if language != "python":
+        return next(
+            (
+                d.fingerprint
+                for d in syntax_definitions(text, language)
+                if d.name == name or d.name.endswith("." + name)
+            ),
+            None,
+        )
     try:
         tree = ast.parse(text)
     except SyntaxError:
@@ -1014,9 +1209,9 @@ def untouched(root: Path, named: list[tuple[str, str]]) -> list[str]:
     left = []
     for path, name in named:
         now = (root / path).read_text(encoding="utf-8") if (root / path).exists() else None
-        if _segment(now, name) is not None and _segment(now, name) == _segment(
-            _head_text(root, path), name
-        ):
+        language = language_of(path) or "python"
+        current = _segment(now, name, language)
+        if current is not None and current == _segment(_head_text(root, path), name, language):
             left.append(name)
     return left
 
@@ -1084,13 +1279,36 @@ def undefined_names(source: str, filename: str = "<module>") -> set[str]:
     return missing
 
 
+def _drop_duplicates_any(root: Path, path: str, text: str, language: str) -> list[str]:
+    seen: dict[str, str] = {}
+    drop: list[tuple[int, int]] = []
+    problems = []
+    for d in syntax_definitions(text, language):
+        if d.name in seen and seen[d.name] == d.fingerprint:
+            drop.append((d.start, d.end))
+        elif d.name in seen:
+            problems.append(f"{path} defines {d.name} twice, differently; keep one")
+        seen[d.name] = d.fingerprint
+    if drop:
+        lines = text.splitlines()
+        for start, end in sorted(_outermost(drop), reverse=True):
+            del lines[start - 1 : end]
+        cleaned = re.sub(r"\n{4,}", "\n\n\n", "\n".join(lines)).rstrip("\n") + "\n"
+        (root / path).write_text(cleaned, encoding="utf-8")
+    return problems
+
+
 def drop_duplicates(root: Path, changed: list[str]) -> list[str]:
     """Remove a top-level definition or import repeated word for word; report ones that differ."""
     problems = []
     for path in changed:
-        if not path.endswith(".py") or not (root / path).exists():
+        language = language_of(path)
+        if language is None or not (root / path).exists():
             continue
         text = (root / path).read_text(encoding="utf-8")
+        if language != "python":
+            problems += _drop_duplicates_any(root, path, text, language)
+            continue
         try:
             tree = ast.parse(text)
         except SyntaxError:
@@ -1116,6 +1334,37 @@ def drop_duplicates(root: Path, changed: list[str]) -> list[str]:
             cleaned = re.sub(r"\n{4,}", "\n\n\n", "\n".join(lines)).rstrip("\n") + "\n"
             (root / path).write_text(cleaned, encoding="utf-8")
     return problems
+
+
+GOPLS = shutil.which("gopls") or str(Path.home() / "go" / "bin" / "gopls")
+
+
+def _gofmt_clean(text: str) -> bool:
+    if not shutil.which("gofmt"):
+        return False
+    out = subprocess.run(["gofmt", "-l"], input=text, capture_output=True, text=True, check=False)
+    return out.returncode == 0 and not out.stdout.strip()
+
+
+def tidy_go(root: Path, changed: list[str], start: dict[str, str | None]) -> None:
+    """Imports fixed by gopls and layout by gofmt, the way every Go repository expects."""
+    for path in changed:
+        if not path.endswith(".go") or not (root / path).exists():
+            continue
+        if Path(GOPLS).exists():
+            subprocess.run(
+                [GOPLS, "imports", "-w", path],
+                cwd=str(root),
+                capture_output=True,
+                timeout=60,
+                check=False,
+                env=scrubbed_env(root),
+            )
+        original = start[path] if path in start else _head_text(root, path)
+        if original is None or _gofmt_clean(original):
+            subprocess.run(
+                ["gofmt", "-w", path], cwd=str(root), capture_output=True, timeout=30, check=False
+            )
 
 
 def add_missing_imports(root: Path, changed: list[str]) -> list[str]:
@@ -1400,7 +1649,8 @@ async def run_procedure(
             return _finish(report, root, baseline, "already_done", "the code already does this")
 
     named = await asyncio.to_thread(named_definitions, root, instruction)
-    protected = {t.partition("::")[0] for t in report.failing_before}
+    known = set(tracked_files(root))
+    protected = {p for t in report.failing_before if (p := file_of_test(root, t, known))}
     editable = list(located.editable)
     current = working_state(root)
     run, feedback = baseline, []
@@ -1446,6 +1696,7 @@ async def run_procedure(
                 changed = drop_noise(root, changed, current)
                 problems = [*problems, *drop_duplicates(root, changed)]
                 imported = add_missing_imports(root, changed)
+                tidy_go(root, changed, current)
                 if imported:
                     problems = [*problems, *(f"added a missing import: {i}" for i in imported)]
                 if not changed and not problems:
@@ -1562,7 +1813,7 @@ async def run_procedure(
                 "the task names " + ", ".join(base.missing) + " but nothing defines it yet"
             )
         for test_id in run.failing:
-            test_path = test_id.partition("::")[0]
+            test_path = file_of_test(root, test_id, known) or test_id.partition("::")[0]
             if (
                 not report.failing_before
                 and test_path not in editable
