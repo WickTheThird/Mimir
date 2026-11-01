@@ -61,7 +61,8 @@ REMOVE = re.compile(
 )
 IDENT = re.compile(
     r"`([A-Za-z_]\w*)`|\b([A-Za-z_][A-Za-z0-9]*(?:_[A-Za-z0-9]+)+)\b"
-    r"|\b([A-Z][a-z0-9]+(?:[A-Z][a-z0-9]*)+)\b|\b([a-z_]\w*)\("
+    r"|\b([A-Z][a-z0-9]+(?:[A-Z][a-z0-9]*)+)\b|\b([a-z]+(?:[A-Z][a-z0-9]*)+)\b"
+    r"|\b([a-z_]\w*)\("
 )
 KNOWN = frozenset(dir(builtins)) | frozenset(keyword.kwlist)
 STOP = frozenset(
@@ -537,7 +538,7 @@ def locate(root: Path, instruction: str, baseline: TestRun) -> Located:
             continue
         hits = _grep_word(root, word)
         if not hits:
-            if "_" in word or any(c.isupper() for c in word[1:]):
+            if written_as_code(instruction, word):
                 new_names.append(word)
             continue
         defined = {p for p, _, text in hits if _defines(text, word)}
@@ -595,9 +596,19 @@ def locate(root: Path, instruction: str, baseline: TestRun) -> Located:
     return Located(chosen, spec, {p: reasons[p] for p in chosen}, new_names)
 
 
+def written_as_code(text: str, word: str) -> bool:
+    """A name the task introduces is spelled like code: snake case, backticks, or a call."""
+    escaped = re.escape(word)
+    return "_" in word.strip("_") or bool(re.search(rf"`{escaped}`|\b{escaped}\s*\(", text))
+
+
+QUOTED = re.compile(r"'[^'\n]*'|\"[^\"\n]*\"")
+
+
 def identifiers(text: str) -> list[str]:
+    """Names in the task, leaving out quoted values like 'Hello_World'."""
     found = []
-    for match in IDENT.finditer(text):
+    for match in IDENT.finditer(QUOTED.sub(" ", text)):
         word = next(g for g in match.groups() if g)
         if len(word) >= 3 and word not in KNOWN and not word.isupper():
             found.append(word)

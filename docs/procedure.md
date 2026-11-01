@@ -58,6 +58,39 @@ What the procedure takes away from the model:
 Each round draws symbol at temperature 0, replace at temperature 0, then
 symbol at 0.7. The tests choose.
 
+## Languages
+
+One parser, tree-sitter, gives every step the structure of the file
+whatever the language: Python, Go, TypeScript and JavaScript, Rust, Java,
+Kotlin, Ruby, C and C++, Swift, PHP, C#, Scala, Lua (`agent/syntax.py`).
+From it come:
+
+- edit targets: functions, methods named by their type (`Store.Get`),
+  types, constants, the import block;
+- the syntax check that undoes a broken edit;
+- the fingerprint that ignores comments, layout and quote style, so a
+  cosmetic rewrite is undone and a pasted duplicate is found;
+- removal by code, including a Go method's doc comment and a TypeScript
+  `test(...)` call with its named import.
+
+Per language on top of that:
+
+| | test command | failures read from | imports | layout |
+|---|---|---|---|---|
+| Python | pytest | `FAILED` lines | added from the project by `symtable` | kept |
+| Go | `go test ./...` | `--- FAIL`, `[build failed]` | `gopls imports` | `gofmt`, if the file was clean |
+| TypeScript, JS | `npm test` (Node's runner, TAP) | `not ok` | kept | kept |
+| Rust | `cargo test` | `... FAILED` | kept | kept |
+| Java, Kotlin, Swift, make | detected | exit code | kept | kept |
+
+The probe test that decides "already done" runs for Python and for Go (a
+temporary `_test.go` in the package, removed afterwards). A run that fails
+before any test reports, a broken build for example, counts as failing.
+
+Test processes find the real toolchains (`GOPATH`, `GOCACHE`, `CARGO_HOME`,
+`RUSTUP_HOME`, npm and Gradle caches) even though their `HOME` is a scratch
+directory beside the worktree.
+
 ## The benchmark
 
 `src/mimir/eval/corpus/tasks.yaml`: 20 tasks over one small multi-module

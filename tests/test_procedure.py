@@ -30,6 +30,7 @@ from mimir.agent.procedure import (
     untouched,
     with_extra_test,
     working_state,
+    written_as_code,
 )
 from mimir.decide import Verdict
 from mimir.eval.tasks import HELDOUT, build_project, grade, load_tasks
@@ -499,3 +500,15 @@ async def test_a_failing_probe_vetoes_an_already_done_verdict(tmp_path):
         max_rounds=1,
     )
     assert report.outcome != "already_done"
+
+
+def test_quoted_values_are_not_names_the_task_introduces():
+    text = "Bug report: slugify('Hello_World') returns 'hello_world' but it should be \"a_b\"."
+    assert identifiers(text) == ["slugify"]
+
+
+def test_only_names_written_as_code_count_as_new():
+    assert written_as_code("Add NextCreditNote(year) to numbering", "NextCreditNote")
+    assert written_as_code("Introduce DEFAULT_LIMIT set to 2", "DEFAULT_LIMIT")
+    assert written_as_code("Add `totalVat` to totals", "totalVat")
+    assert not written_as_code("Support iPhone users in the cart", "iPhone")
