@@ -15,10 +15,11 @@ from typing import Any
 import yaml
 
 from mimir.agent.loop import CodingAgent
-from mimir.agent.procedure import run_procedure
+from mimir.agent.procedure import SOURCE_SUFFIXES, run_procedure
 from mimir.decide import LocalDecider, build_decider
 from mimir.eval.coding import worktree_diff
 from mimir.logging import get_logger
+from mimir.tools.code import tool_homes
 from mimir.tools.repo import get_repository_directory
 from mimir.worktree import WorktreeError, WorktreeManager
 
@@ -27,6 +28,8 @@ log = get_logger(__name__)
 CORPUS = Path(__file__).parent / "corpus" / "tasks.yaml"
 HELDOUT = Path(__file__).parent / "corpus" / "tasks_heldout.yaml"
 HELDOUT2 = Path(__file__).parent / "corpus" / "tasks_heldout2.yaml"
+GO = Path(__file__).parent / "corpus" / "tasks_go.yaml"
+CORPORA = {"main": CORPUS, "heldout1": HELDOUT, "heldout2": HELDOUT2, "go": GO}
 PROJECTS = Path(__file__).parent / "corpus" / "projects"
 
 
@@ -135,6 +138,7 @@ def run_tests(root: Path, command: str, timeout: int = 120) -> tuple[bool | None
             timeout=timeout,
             check=False,
             env={
+                **tool_homes(),
                 "PATH": "/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin",
                 "HOME": str(root),
                 "PYTHONDONTWRITEBYTECODE": "1",
@@ -177,8 +181,11 @@ def grade(task: Task, root: Path) -> tuple[list[str], str, str]:
     for needle in task.expect_absent_in_repo:
         hits = [
             p
-            for p in root.rglob("*.py")
-            if ".git" not in p.parts and needle in p.read_text(encoding="utf-8", errors="replace")
+            for p in root.rglob("*")
+            if ".git" not in p.parts
+            and p.suffix in SOURCE_SUFFIXES
+            and p.is_file()
+            and needle in p.read_text(encoding="utf-8", errors="replace")
         ]
         if hits:
             failures.append(f"{needle!r} still in {sorted(str(h.relative_to(root)) for h in hits)}")

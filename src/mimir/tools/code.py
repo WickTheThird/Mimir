@@ -70,6 +70,23 @@ def _verify(ctx: ToolContext, root: Path, relative: str, *, updated: str,
 _LINE_PREFIX = re.compile(r"^\s*\d+\s{2}", re.MULTILINE)
 
 
+def tool_homes() -> dict[str, str]:
+    """Where installed toolchains and caches live, so a test home elsewhere still finds them."""
+    home = Path.home()
+    homes = {
+        "GOPATH": home / "go",
+        "GOCACHE": home / "Library" / "Caches" / "go-build",
+        "GOMODCACHE": home / "go" / "pkg" / "mod",
+        "CARGO_HOME": home / ".cargo",
+        "RUSTUP_HOME": home / ".rustup",
+        "npm_config_cache": home / ".npm",
+        "GRADLE_USER_HOME": home / ".gradle",
+    }
+    out = {key: os.environ.get(key) or str(value) for key, value in homes.items()}
+    out["GOTOOLCHAIN"] = os.environ.get("GOTOOLCHAIN", "local")
+    return out
+
+
 def scrubbed_env(root: Path) -> dict[str, str]:
     """The environment minus credentials, with HOME outside the worktree."""
     env = {
@@ -80,6 +97,7 @@ def scrubbed_env(root: Path) -> dict[str, str]:
     }
     home = home_for(root)
     home.mkdir(parents=True, exist_ok=True)
+    env = {**tool_homes(), **env}
     env["HOME"] = str(home)
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     return env

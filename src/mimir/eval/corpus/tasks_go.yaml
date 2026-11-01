@@ -1,0 +1,265 @@
+project: ledger
+test_command: "go test ./..."
+cases:
+  - id: go-fix-format-padding
+    pair: format
+    instruction: "The money tests are failing. Fix it."
+    mutate:
+      - path: money/money.go
+        find: 'return fmt.Sprintf("%s%s%d.%02d", sign, symbol, minor/100, minor%100)'
+        replace: 'return fmt.Sprintf("%s%s%d.%d", sign, symbol, minor/100, minor%100)'
+    reference:
+      - path: money/money.go
+        find: 'return fmt.Sprintf("%s%s%d.%d", sign, symbol, minor/100, minor%100)'
+        replace: 'return fmt.Sprintf("%s%s%d.%02d", sign, symbol, minor/100, minor%100)'
+    expect_files: [money/money.go]
+    expect_files_untouched: [money/money_test.go]
+
+  - id: go-format-already
+    pair: format
+    instruction: "FormatMinor must always show two digits of cents."
+    expect_max_lines_changed: 0
+
+  - id: go-fix-next-year
+    pair: numbering
+    instruction: "After INV-2025-007 the first 2026 invoice comes out as INV-2026-008. Numbering should restart at 001 each year."
+    mutate:
+      - path: numbering/numbering.go
+        find: "		if p == prefix && y == year && seq > highest {"
+        replace: "		if p == prefix && seq > highest {"
+    reference:
+      - path: numbering/numbering.go
+        find: "		if p == prefix && seq > highest {"
+        replace: "		if p == prefix && y == year && seq > highest {"
+    hidden_tests:
+      numbering/hidden_year_test.go: |
+        package numbering
+
+        import "testing"
+
+        func TestHiddenRestartsEachYear(t *testing.T) {
+        	if got := Next("INV", 2026, []string{"INV-2025-007"}); got != "INV-2026-001" {
+        		t.Fatalf("got %s", got)
+        	}
+        	if got := Next("INV", 2026, []string{"INV-2025-007", "INV-2026-002"}); got != "INV-2026-003" {
+        		t.Fatalf("got %s", got)
+        	}
+        }
+
+  - id: go-feature-credit-note
+    pair: numbering
+    instruction: "Add NextCreditNote(year int, existing []string) string to the numbering package. Credit notes use the CN prefix and their own sequence, so the first one is CN-2026-001 even when invoices exist."
+    reference:
+      - path: numbering/numbering.go
+        find: |-
+          	return fmt.Sprintf("%s-%d-%03d", prefix, year, highest+1)
+          }
+        replace: |-
+          	return fmt.Sprintf("%s-%d-%03d", prefix, year, highest+1)
+          }
+
+          // NextCreditNote is the next credit note number in the year.
+          func NextCreditNote(year int, existing []string) string {
+          	return Next("CN", year, existing)
+          }
+    hidden_tests:
+      numbering/hidden_credit_test.go: |
+        package numbering
+
+        import "testing"
+
+        func TestHiddenCreditNotes(t *testing.T) {
+        	if got := NextCreditNote(2026, []string{"INV-2026-004"}); got != "CN-2026-001" {
+        		t.Fatalf("got %s", got)
+        	}
+        	if got := NextCreditNote(2026, []string{"CN-2026-001", "INV-2026-009"}); got != "CN-2026-002" {
+        		t.Fatalf("got %s", got)
+        	}
+        }
+
+  - id: go-feature-symbols
+    pair: money
+    instruction: 'FormatMinor should use £ for GBP and $ for USD, keep € for EUR, and for any other currency put the ISO code and a space first, like "CHF 12.05".'
+    reference:
+      - path: money/money.go
+        find: 'var symbols = map[string]string{"EUR": "€"}'
+        replace: 'var symbols = map[string]string{"EUR": "€", "GBP": "£", "USD": "$"}'
+      - path: money/money.go
+        find: '		symbol = "€"'
+        replace: '		symbol = currency + " "'
+    hidden_tests:
+      money/hidden_symbols_test.go: |
+        package money
+
+        import "testing"
+
+        func TestHiddenSymbols(t *testing.T) {
+        	cases := map[string]string{"EUR": "€12.05", "GBP": "£12.05", "USD": "$12.05", "CHF": "CHF 12.05"}
+        	for currency, want := range cases {
+        		if got := FormatMinor(1205, currency); got != want {
+        			t.Errorf("%s: got %q want %q", currency, got, want)
+        		}
+        	}
+        }
+
+  - id: go-fix-parse-error
+    pair: money
+    instruction: 'ParseMinor("12.x5") returns 1200 with no error. It should return an error for anything that is not a number.'
+    mutate:
+      - path: money/money.go
+        find: |
+          	f, err := strconv.ParseInt(fraction, 10, 64)
+          	if err != nil {
+          		return 0, fmt.Errorf("parse %q: %w", amount, err)
+          	}
+        replace: |
+          	f, _ := strconv.ParseInt(fraction, 10, 64)
+    reference:
+      - path: money/money.go
+        find: |
+          	f, _ := strconv.ParseInt(fraction, 10, 64)
+        replace: |
+          	f, err := strconv.ParseInt(fraction, 10, 64)
+          	if err != nil {
+          		return 0, fmt.Errorf("parse %q: %w", amount, err)
+          	}
+    hidden_tests:
+      money/hidden_parse_test.go: |
+        package money
+
+        import "testing"
+
+        func TestHiddenRejectsGarbage(t *testing.T) {
+        	for _, in := range []string{"12.x5", "abc", "1.2.3"} {
+        		if _, err := ParseMinor(in); err == nil {
+        			t.Errorf("ParseMinor(%q) accepted", in)
+        		}
+        	}
+        	if got, err := ParseMinor("12.5"); err != nil || got != 1250 {
+        		t.Errorf("12.5: %d %v", got, err)
+        	}
+        }
+
+  - id: go-feature-customer-case
+    pair: store
+    instruction: "ByCustomer should match the customer name case-insensitively, so acme finds invoices for Acme."
+    reference:
+      - path: store/store.go
+        find: "		if inv.Customer == customer {"
+        replace: "		if strings.EqualFold(inv.Customer, customer) {"
+      - path: store/store.go
+        find: |-
+          	"sort"
+          )
+        replace: |-
+          	"sort"
+          	"strings"
+          )
+    hidden_tests:
+      store/hidden_case_test.go: |
+        package store
+
+        import "testing"
+
+        func TestHiddenCaseInsensitive(t *testing.T) {
+        	s := New()
+        	_ = s.Add(Invoice{"INV-2026-001", "Acme", 1})
+        	if got := s.ByCustomer("acme"); len(got) != 1 {
+        		t.Fatalf("got %v", got)
+        	}
+        	if got := s.ByCustomer("ACME"); len(got) != 1 {
+        		t.Fatalf("got %v", got)
+        	}
+        	if got := s.ByCustomer("other"); len(got) != 0 {
+        		t.Fatalf("got %v", got)
+        	}
+        }
+
+  - id: go-remove-legacy
+    pair: store
+    instruction: "Remove the deprecated LegacyTotal method and its test."
+    reference:
+      - path: store/store.go
+        find: |
+
+
+          // LegacyTotal is deprecated: the sum of every invoice, from before reports.
+          func (s *Store) LegacyTotal() int64 {
+          	var total int64
+          	for _, inv := range s.byNumber {
+          		total += inv.Minor
+          	}
+          	return total
+          }
+        replace: "\n"
+      - path: store/store_test.go
+        find: |
+
+
+          func TestLegacyTotal(t *testing.T) {
+          	if got := seeded(t).LegacyTotal(); got != 1750 {
+          		t.Fatalf("got %d", got)
+          	}
+          }
+        replace: "\n"
+    expect_absent_in_repo: ["LegacyTotal"]
+
+  - id: go-rename-format
+    pair: report
+    instruction: "Rename FormatMinor to FormatMoney everywhere."
+    reference:
+      - path: money/money.go
+        find: "FormatMinor"
+        replace: "FormatMoney"
+        all: true
+      - path: money/money_test.go
+        find: "FormatMinor("
+        replace: "FormatMoney("
+        all: true
+      - path: report/report.go
+        find: "FormatMinor"
+        replace: "FormatMoney"
+        all: true
+    hidden_tests:
+      money/hidden_rename_test.go: |
+        package money
+
+        import "testing"
+
+        func TestHiddenRenamed(t *testing.T) {
+        	if got := FormatMoney(1205, "EUR"); got != "€12.05" {
+        		t.Fatalf("got %q", got)
+        	}
+        }
+    expect_absent_in_repo: ["FormatMinor("]
+
+  - id: go-feature-summary-count
+    pair: report
+    instruction: 'Summary should end with a count line after the total, like "Invoices 2".'
+    reference:
+      - path: report/report.go
+        find: '	lines = append(lines, "Total "+money.FormatMinor(total, "EUR"))'
+        replace: |-
+          	lines = append(lines, "Total "+money.FormatMinor(total, "EUR"))
+          	lines = append(lines, fmt.Sprintf("Invoices %d", len(lines)-1))
+      - path: report/report_test.go
+        find: '"Total €12.55"}'
+        replace: '"Total €12.55", "Invoices 2"}'
+    hidden_tests:
+      report/hidden_count_test.go: |
+        package report
+
+        import (
+        	"testing"
+
+        	"example.com/ledger/store"
+        )
+
+        func TestHiddenCount(t *testing.T) {
+        	s := store.New()
+        	_ = s.Add(store.Invoice{Number: "INV-2026-001", Customer: "Acme", Minor: 100})
+        	got := Summary(s, "Acme")
+        	if got[len(got)-1] != "Invoices 1" || got[len(got)-2] != "Total €1.00" {
+        		t.Fatalf("got %v", got)
+        	}
+        }

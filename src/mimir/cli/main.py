@@ -20,11 +20,11 @@ from mimir.cli import render
 from mimir.cli.approvals import attach_cli_approvals
 from mimir.config import get_settings, reset_settings_cache
 from mimir.eval import tasks as coding_tasks
-from mimir.knowledge import sweep as operator_sweep
-from mimir.skills import installed as installed_skills
 from mimir.graph.runner import EventType, InvestigationRunner, RunEvent
+from mimir.knowledge import sweep as operator_sweep
 from mimir.logging import configure_logging
 from mimir.models.state import EnvironmentContext, InvestigationState
+from mimir.skills import installed as installed_skills
 
 app = typer.Typer(
     name="mimir",
@@ -366,6 +366,7 @@ def bench(
     context: int = typer.Option(0, "--context", help="Context window to assume."),
     out: Path | None = typer.Option(None, "--out", help="Write results as JSON here."),
     heldout: int = typer.Option(0, "--heldout", help="Run held-out set 1 or 2 instead."),
+    corpus: str = typer.Option("", "--corpus", help="main, heldout1, heldout2 or go."),
 ) -> None:
     """Run the agentic coding tasks and grade them with hidden tests."""
     settings = get_settings()
@@ -378,8 +379,9 @@ def bench(
             profile.context_window = context
     runner = _build_runner(quiet=True)
     wanted = {i.strip() for i in only.split(",") if i.strip()}
-    corpus = {1: coding_tasks.HELDOUT, 2: coding_tasks.HELDOUT2}.get(heldout, coding_tasks.CORPUS)
-    selected = [t for t in coding_tasks.load_tasks(corpus) if not wanted or t.id in wanted]
+    chosen = coding_tasks.CORPORA.get(corpus) or {
+        1: coding_tasks.HELDOUT, 2: coding_tasks.HELDOUT2}.get(heldout, coding_tasks.CORPUS)
+    selected = [t for t in coding_tasks.load_tasks(chosen) if not wanted or t.id in wanted]
     used = model or settings.models.profiles[settings.models.routing.default].model
     base = settings.home / "bench"
     base.mkdir(parents=True, exist_ok=True)

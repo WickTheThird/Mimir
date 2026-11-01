@@ -33,6 +33,9 @@ dependencies = [
     "rich>=13.7",
     "prompt-toolkit>=3.0.43",
     "psutil>=5.9",
+    # Code structure, every language
+    "tree-sitter>=0.23",
+    "tree-sitter-language-pack>=0.7",
     # Web helpers
     "beautifulsoup4>=4.12",
     "lxml>=5.2",
