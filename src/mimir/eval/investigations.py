@@ -1,4 +1,4 @@
-"""Investigation benchmark: questions over the corpus projects, graded by the claims they establish."""
+"""Investigation benchmark: questions over the corpus projects, graded by the claims they make."""
 
 from __future__ import annotations
 

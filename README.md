@@ -77,6 +77,7 @@ Longer documentation lives in [docs/](docs/):
 - [docs/code-tasks.md](docs/code-tasks.md)
 - [docs/procedure.md](docs/procedure.md): coding tasks as a fixed procedure, and the benchmark
 - [docs/operator.md](docs/operator.md): the startup sweep, the operator profile, installed skills
+- [docs/investigation.md](docs/investigation.md): checking a request against the code, claims and their sources
 - [docs/ADR-003.md](docs/ADR-003.md)
 
 ## Safety posture
