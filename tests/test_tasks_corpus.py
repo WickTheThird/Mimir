@@ -2,18 +2,30 @@
 
 import pytest
 
-from mimir.eval.tasks import GO, HELDOUT, HELDOUT2, apply_edits, build_project, grade, load_tasks
+from mimir.eval.tasks import (
+    GO,
+    HELDOUT,
+    HELDOUT2,
+    TS,
+    apply_edits,
+    build_project,
+    grade,
+    load_tasks,
+)
 
 MAIN = load_tasks()
-NEEDLESS = {"ledger": ("money/money.go", "var unusedForTest = 1")}
-TASKS = MAIN + load_tasks(HELDOUT) + load_tasks(HELDOUT2) + load_tasks(GO)
+NEEDLESS = {
+    "ledger": ("money/money.go", "var unusedForTest = 1"),
+    "shop": ("src/money.ts", "export const unusedForTest = 1;"),
+}
+TASKS = MAIN + load_tasks(HELDOUT) + load_tasks(HELDOUT2) + load_tasks(GO) + load_tasks(TS)
 
 
 def test_the_corpus_is_large_enough_and_every_pair_has_two_sides():
     assert len(MAIN) >= 20
     sides: dict[str, int] = {}
     for t in TASKS:
-        assert t.project in ("invoicing", "booking", "stock", "ledger")
+        assert t.project in ("invoicing", "booking", "stock", "ledger", "shop")
         sides[(t.project, t.pair)] = sides.get((t.project, t.pair), 0) + 1
     assert all(n == 2 for n in sides.values()), sides
 

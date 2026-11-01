@@ -1,0 +1,168 @@
+project: shop
+test_command: "npm test --silent"
+cases:
+  - id: ts-fix-total
+    pair: cart
+    instruction: "The cart tests are failing. Fix it."
+    mutate:
+      - path: src/cart.ts
+        find: "    return this.lines.reduce((sum, l) => sum + l.unitMinor * l.qty, 0);"
+        replace: "    return this.lines.reduce((sum, l) => sum + l.unitMinor, 0);"
+    reference:
+      - path: src/cart.ts
+        find: "    return this.lines.reduce((sum, l) => sum + l.unitMinor, 0);"
+        replace: "    return this.lines.reduce((sum, l) => sum + l.unitMinor * l.qty, 0);"
+    expect_files: [src/cart.ts]
+    expect_files_untouched: [test/cart.test.ts]
+
+  - id: ts-cart-already
+    pair: cart
+    instruction: "Cart.total must multiply each line's unit price by its quantity."
+    expect_max_lines_changed: 0
+
+  - id: ts-feature-remove
+    pair: cart2
+    instruction: "Add Cart.remove(sku) that drops the line with that SKU and returns true, or returns false when there is no such line."
+    reference:
+      - path: src/cart.ts
+        find: |2
+            total(): number {
+        replace: |2
+            remove(sku: string): boolean {
+              const before = this.lines.length;
+              this.lines = this.lines.filter((l) => l.sku !== sku);
+              return this.lines.length < before;
+            }
+
+            total(): number {
+    hidden_tests:
+      test/hidden_remove.test.ts: |
+        import { test } from "node:test";
+        import assert from "node:assert/strict";
+        import { Cart } from "../src/cart.ts";
+
+        test("remove drops the line", () => {
+          const cart = new Cart();
+          cart.add({ sku: "A", unitMinor: 250, qty: 2 });
+          cart.add({ sku: "B", unitMinor: 100, qty: 1 });
+          assert.equal(cart.remove("A"), true);
+          assert.equal(cart.total(), 100);
+          assert.equal(cart.remove("Z"), false);
+        });
+
+  - id: ts-rename-applycode
+    pair: cart2
+    instruction: "Rename applyCode to applyDiscount everywhere."
+    reference:
+      - path: src/discount.ts
+        find: "applyCode"
+        replace: "applyDiscount"
+        all: true
+      - path: test/discount.test.ts
+        find: "applyCode"
+        replace: "applyDiscount"
+        all: true
+    hidden_tests:
+      test/hidden_rename.test.ts: |
+        import { test } from "node:test";
+        import assert from "node:assert/strict";
+        import { applyDiscount } from "../src/discount.ts";
+
+        test("renamed", () => {
+          assert.equal(applyDiscount(1000, "HALF"), 500);
+        });
+    expect_absent_in_repo: ["applyCode"]
+
+  - id: ts-fix-slug-dashes
+    pair: slug
+    instruction: "Bug report: slugify('Hello_World') returns 'hello_world' but it should be 'hello-world'."
+    mutate:
+      - path: src/slug.ts
+        find: '    .replace(/[^a-z0-9]+/g, "-")'
+        replace: '    .replace(/[^a-z0-9_]+/g, "-")'
+    reference:
+      - path: src/slug.ts
+        find: '    .replace(/[^a-z0-9_]+/g, "-")'
+        replace: '    .replace(/[^a-z0-9]+/g, "-")'
+    hidden_tests:
+      test/hidden_slug.test.ts: |
+        import { test } from "node:test";
+        import assert from "node:assert/strict";
+        import { slugify } from "../src/slug.ts";
+
+        test("underscores become dashes", () => {
+          assert.equal(slugify("Hello_World"), "hello-world");
+          assert.equal(slugify("a__b"), "a-b");
+        });
+
+  - id: ts-feature-slug-max
+    pair: slug
+    instruction: "slugify should cut slugs to at most 40 characters, and never end with a dash."
+    reference:
+      - path: src/slug.ts
+        find: |2
+              .replace(/^-|-$/g, "");
+        replace: |2
+              .replace(/^-|-$/g, "")
+              .slice(0, 40)
+              .replace(/-$/, "");
+    hidden_tests:
+      test/hidden_slug_max.test.ts: |
+        import { test } from "node:test";
+        import assert from "node:assert/strict";
+        import { slugify } from "../src/slug.ts";
+
+        test("slugs are at most 40 characters", () => {
+          const slug = slugify("word ".repeat(30));
+          assert.ok(slug.length <= 40);
+          assert.ok(!slug.endsWith("-"));
+          assert.equal(slugify("short one"), "short-one");
+        });
+
+  - id: ts-feature-currencies
+    pair: money
+    instruction: "formatMinor should use £ for GBP and $ for USD, keep € for EUR, and for any other currency put the ISO code and a space first, like 'CHF 12.05'."
+    reference:
+      - path: src/money.ts
+        find: 'const SYMBOLS: Record<string, string> = { EUR: "€" };'
+        replace: 'const SYMBOLS: Record<string, string> = { EUR: "€", GBP: "£", USD: "$" };'
+      - path: src/money.ts
+        find: '  const symbol = SYMBOLS[currency] ?? "€";'
+        replace: '  const symbol = SYMBOLS[currency] ?? `${currency} `;'
+    hidden_tests:
+      test/hidden_currency.test.ts: |
+        import { test } from "node:test";
+        import assert from "node:assert/strict";
+        import { formatMinor } from "../src/money.ts";
+
+        test("currencies", () => {
+          assert.equal(formatMinor(1205, "EUR"), "€12.05");
+          assert.equal(formatMinor(1205, "GBP"), "£12.05");
+          assert.equal(formatMinor(1205, "USD"), "$12.05");
+          assert.equal(formatMinor(1205, "CHF"), "CHF 12.05");
+        });
+
+  - id: ts-remove-legacy
+    pair: money
+    instruction: "Remove the deprecated legacyFormat function and its test."
+    reference:
+      - path: src/money.ts
+        find: |
+
+
+          export function legacyFormat(minor: number): string {
+            return `${minor / 100}`;
+          }
+        replace: "\n"
+      - path: test/money.test.ts
+        find: |
+
+
+          test("legacyFormat keeps the old shape", () => {
+            assert.equal(legacyFormat(1250), "12.5");
+          });
+        replace: "\n"
+      - path: test/money.test.ts
+        find: 'import { formatMinor, legacyFormat } from "../src/money.ts";'
+        replace: 'import { formatMinor } from "../src/money.ts";'
+    expect_absent_in_repo: ["legacyFormat"]

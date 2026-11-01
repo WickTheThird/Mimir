@@ -711,13 +711,30 @@ def _test_spans_using(text: str, path: str, name: str) -> list[tuple[int, int]]:
             and word.search(ast.get_source_segment(text, n) or "")
         ]
     lines = text.splitlines()
-    return _outermost(
-        [
-            (_with_comments(lines, d.start), d.end)
-            for d in syntax_definitions(text, language or "")
-            if d.kind == "function" and word.search("\n".join(lines[d.start - 1 : d.end]))
-        ]
-    )
+    spans = [
+        (_with_comments(lines, d.start), d.end)
+        for d in syntax_definitions(text, language or "")
+        if d.kind == "function" and word.search("\n".join(lines[d.start - 1 : d.end]))
+    ]
+    if language in ("typescript", "tsx", "javascript"):
+        for node in syntax_parse(text, language).root_node.named_children:
+            call = node.named_children[0] if node.type == "expression_statement" else None
+            callee = call.child_by_field_name("function") if call is not None else None
+            named = callee is not None and callee.text.decode() in ("test", "it", "describe")
+            if named and word.search(node.text.decode()):
+                start = _with_comments(lines, node.start_point[0] + 1)
+                spans.append((start, node.end_point[0] + 1))
+    return _outermost(spans)
+
+
+def _without_named_import(text: str, name: str) -> str:
+    def fix(match: re.Match[str]) -> str:
+        names = [n.strip() for n in match.group(2).split(",") if n.strip() and n.strip() != name]
+        return f"{match.group(1)}{{ {', '.join(names)} }}{match.group(3)}" if names else ""
+
+    word = re.escape(name)
+    pattern = rf"^(import\s+)\{{([^}}]*\b{word}\b[^}}]*)\}}(\s+from\s+['\"][^'\"]+['\"];?\n)"
+    return re.sub(pattern, fix, text, flags=re.M)
 
 
 def remove_definition(root: Path, name: str, with_tests: bool) -> tuple[list[str], str]:
@@ -740,6 +757,8 @@ def remove_definition(root: Path, name: str, with_tests: bool) -> tuple[list[str
             text = _drop_lines(text, span_start, span_end)
         if path.endswith(".py"):
             text = _without_import(text, name)
+        elif language_of(path) in ("typescript", "tsx", "javascript"):
+            text = _without_named_import(text, name)
         (root / path).write_text(text, encoding="utf-8")
         changed.append(path)
     remaining = sorted({p for p, _, _ in _grep_word(root, name)})

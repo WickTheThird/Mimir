@@ -29,7 +29,8 @@ CORPUS = Path(__file__).parent / "corpus" / "tasks.yaml"
 HELDOUT = Path(__file__).parent / "corpus" / "tasks_heldout.yaml"
 HELDOUT2 = Path(__file__).parent / "corpus" / "tasks_heldout2.yaml"
 GO = Path(__file__).parent / "corpus" / "tasks_go.yaml"
-CORPORA = {"main": CORPUS, "heldout1": HELDOUT, "heldout2": HELDOUT2, "go": GO}
+TS = Path(__file__).parent / "corpus" / "tasks_ts.yaml"
+CORPORA = {"main": CORPUS, "heldout1": HELDOUT, "heldout2": HELDOUT2, "go": GO, "ts": TS}
 PROJECTS = Path(__file__).parent / "corpus" / "projects"
 
 
