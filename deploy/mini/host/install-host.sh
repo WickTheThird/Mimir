@@ -7,7 +7,7 @@ brew list ollama >/dev/null 2>&1 || brew install ollama
 launchctl setenv OLLAMA_HOST "$GATEWAY:11434"
 brew services restart ollama
 sleep 3
-OLLAMA_HOST="$GATEWAY:11434" ollama pull qwen2.5:7b
+OLLAMA_HOST="$GATEWAY:11434" ollama pull qwen2.5-coder:7b
 OLLAMA_HOST="$GATEWAY:11434" ollama pull nomic-embed-text
 echo "== Kev-0.8B (bf16, ~1.6GB; the 4B does not fit beside the 7B in 16GB)"
 [ -d "$HOME/kev" ] || git clone -q https://github.com/jaredpalmer/kev.git "$HOME/kev"

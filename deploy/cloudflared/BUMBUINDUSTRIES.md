@@ -21,7 +21,7 @@ work. One tunnel with two hostnames is simpler to keep alive.
 ## On the mini, once
 
 ```bash
-# services (see ../mini/README.md): Ollama with qwen2.5:7b, Kev-4B, facade, MCP
+# services (see ../mini/README.md): Ollama with qwen2.5-coder:7b, Kev-4B, facade, MCP
 # a key for Warp; it is shown once
 mimir keys create --label warp
 

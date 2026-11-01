@@ -6,8 +6,8 @@
 # laptop; the corpus that would justify it here does not exist yet.
 models:
   profiles:
-    fast: {alias: fast, runtime: ollama, model: "qwen2.5:7b", context_window: 8192}
-    deep: {alias: deep, runtime: ollama, model: "qwen2.5:7b", context_window: 8192}
+    fast: {alias: fast, runtime: ollama, model: "qwen2.5-coder:7b", context_window: 8192}
+    deep: {alias: deep, runtime: ollama, model: "qwen2.5-coder:7b", context_window: 8192}
     embed: {alias: embed, runtime: ollama, model: "nomic-embed-text"}
   routing:
     default: deep

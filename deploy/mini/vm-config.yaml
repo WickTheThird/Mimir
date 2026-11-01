@@ -2,8 +2,8 @@
 # host; 192.168.64.1 is the UTM shared-network gateway (check: ip route | head -1).
 models:
   profiles:
-    fast:  {alias: fast,  runtime: ollama, model: "qwen2.5:7b",      context_window: 8192, base_url: "http://192.168.64.1:11434/v1"}
-    deep:  {alias: deep,  runtime: ollama, model: "qwen2.5:7b",      context_window: 8192, base_url: "http://192.168.64.1:11434/v1"}
+    fast:  {alias: fast,  runtime: ollama, model: "qwen2.5-coder:7b", context_window: 8192, base_url: "http://192.168.64.1:11434/v1"}
+    deep:  {alias: deep,  runtime: ollama, model: "qwen2.5-coder:7b", context_window: 8192, base_url: "http://192.168.64.1:11434/v1"}
     embed: {alias: embed, runtime: ollama, model: "nomic-embed-text", base_url: "http://192.168.64.1:11434/v1"}
   routing:
     default: deep

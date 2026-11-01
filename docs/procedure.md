@@ -137,6 +137,27 @@ How to read it:
   (whitespace-only lines as blank, a currency fallback), or no valid edit at
   all for a regex.
 
+### Languages and the 7B models, 2026-11-01
+
+All on the same procedure code, one run each unless noted.
+
+| | 30B coder | 7B coder | 7B general | free loop 30B |
+|---|---|---|---|---|
+| Python main, 20 | 20 (x3) | 14, 15, 15 | 16 | 8 (x3) |
+| Python held-out 1, 10 | 8 | 5 | 4 | 4 |
+| Python held-out 2, 10 | 6 | 7 | 7 | 4 |
+| Go, 10 | 9 | 6 | 5 | 7 |
+| TypeScript, 8 | 7 | 7 | 7 | 3 |
+
+- The procedure beats the free loop in every language.
+- The coder 7B matches the general 7B on Python and beats it on Go, so it
+  is the mini's model now (`deploy/mini`).
+- Renames and removals are done by code in every language, in about a
+  second, and passed in every run.
+- What is left on these sets is the model: half of a two-part
+  requirement, a function that does not exist in Go's standard library,
+  a regex replacement that leaves a double dash.
+
 The free loop also showed why it cannot be trusted with tests: it chose a
 Rust test command in a Python repository and, with `HOME` set to the
 worktree, installed a Rust toolchain into the change. Test processes now

@@ -14,7 +14,7 @@ config, reachable from Warp over the tunnel described in
 | `com.mimir.api` | OpenAI-compatible facade, key-authenticated | 8000 | shares Ollama |
 | `com.mimir.mcp` | MIMIR's capabilities as MCP tools for Warp (streamable HTTP) | 8010 | shares Ollama |
 
-Ollama holds `qwen2.5:7b` (4.7GB, 8k context) and `nomic-embed-text`. Total
+Ollama holds `qwen2.5-coder:7b` (4.7GB, 8k context) and `nomic-embed-text`. Total
 resident about 11GB on 16GB. Kev-4B is ~8GB in bf16 and does not fit beside
 the 7B on this machine; 0.8B costs about 0.05 accuracy on Kev's own suite,
 and computed facts and the margin floor come before it everywhere.
@@ -23,7 +23,7 @@ and computed facts and the margin floor come before it everywhere.
 
 ```bash
 # once: the model tier
-ollama pull qwen2.5:7b && ollama pull nomic-embed-text
+ollama pull qwen2.5-coder:7b && ollama pull nomic-embed-text
 git clone https://github.com/jaredpalmer/kev.git ~/Documents/PERS/kev && (cd ~/Documents/PERS/kev && uv sync --extra serve)
 
 # config and keys
