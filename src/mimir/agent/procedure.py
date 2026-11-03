@@ -619,7 +619,7 @@ def written_as_code(text: str, word: str) -> bool:
 
 
 PATHS = re.compile(r"(?<![\w.])/[\w{}/.:<>-]+|\{[\w.]+\}")
-QUOTED = re.compile(r"'[^'\n]*'|\"[^\"\n]*\"")
+QUOTED = re.compile(r"(?<![A-Za-z])'[^'\n]*'(?![A-Za-z])|\"[^\"\n]*\"")
 
 
 def identifiers(text: str) -> list[str]:
@@ -1729,7 +1729,7 @@ async def probe_go(
     return None
 
 
-TS_PROBE_SYSTEM = """You write one test for Node's built-in runner that passes only when the task is done.
+TS_PROBE_SYSTEM = """You write one Node test that passes only when the task is done.
 
 Import test from "node:test" and assert from "node:assert/strict", and import
 what it needs from the project with relative paths exactly as the existing
@@ -1740,7 +1740,7 @@ using the values the task gives. Reply with JSON: {"test": "<the complete file>"
 async def probe_ts(
     router: Any, root: Path, instruction: str, located: Located, python: str
 ) -> bool | None:
-    """The probe for TypeScript and JavaScript: a temporary test run once with Node, then removed."""
+    """The probe for TypeScript and JavaScript: a temporary test, run once, then removed."""
     files = [p for p in located.editable if language_of(p) in JS_LANGUAGES]
     if not files:
         return None

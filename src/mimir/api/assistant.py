@@ -16,7 +16,15 @@ from mimir.agent.ops import OpsAgent
 from mimir.agent.procedure import describe_stage
 from mimir.api.agent_mode import CLUSTER_TOOLS, pick_repo, repo_words, search_phrase
 from mimir.api.agent_mode import _overview as overview
-from mimir.api.change import Change, change_markdown, is_change_request, make_change
+from mimir.api.change import (
+    Change,
+    change_markdown,
+    decider_for,
+    is_change_request,
+    make_change,
+)
+from mimir.build.run import Build
+from mimir.build.run import build as build_feature
 from mimir.decide import Choice, build_decider, decide_async
 from mimir.decide.local import LocalDecider
 from mimir.investigate.claims import Investigation
@@ -44,7 +52,7 @@ from mimir.verify.grounding import check as grounding
 log = get_logger(__name__)
 
 INTENTS: tuple[str, ...] = (
-    "locate", "trace", "explain", "gap", "scope", "investigate", "change", "live", "draft",
+    "locate", "trace", "explain", "gap", "scope", "investigate", "build", "change", "live", "draft",
     "revise", "continue", "chat",
 )
 INTENT_HELP = {
@@ -55,6 +63,7 @@ INTENT_HELP = {
     "scope": "what it would take to build or change something",
     "change": "make a change to the code: fix a bug, add, rename or remove something",
     "investigate": "investigate a ticket or request against the code: what exists, what it assumes",
+    "build": "build a feature in steps, across files or repositories",
     "live": "what is running or failing in the clusters right now",
     "draft": "write a reply or message for someone",
     "revise": "change, shorten, or double-check the previous answer",
@@ -86,6 +95,7 @@ class Turn:
     steps: int = 0
     change: Change | None = None
     investigation: Investigation | None = None
+    build: Build | None = None
 
 
 
@@ -108,6 +118,7 @@ REVISE = _R(r"^\s*(?:(?:ok|okay|so|well|and|alright),?\s+)?(make (it|the reply|t
 LOCATE = _R(r"\b(where|which files?|in what files?|find)\b")
 INVESTIGATE = _R(r"^\s*(?:please\s+)?(?:investigate|look into|dig into|check whether|verify (?:that|whether)|"
                  r"ticket\b|[A-Z]{2,6}-\d{2,6}\b)|\b(?:investigate|dig into) (?:this|the) (?:ticket|request)\b")
+FILE_PATH = re.compile(r"(?<![\w/.-])[\w/.-]+\.(?:py|go|ts|tsx|js|rs|java|kt|rb|swift|sql)\b")
 TICKET = re.compile(r"\b[A-Z]{2,6}-\d{2,6}\b|\b(?:ticket|acceptance criteria)\b")
 CONTINUE = _R(r"^\s*(?:ok\s+|so\s+|hey\s+)?(?:where (?:were|did) we(?: leave off)?|"
               r"where did i leave off|what was i (?:doing|working on)|pick up where|catch me up|"
@@ -131,10 +142,13 @@ def rule_intent(question: str, has_history: bool, *, regions: tuple[str, ...] = 
         return "revise"
     if re.search(r"\bwhat (exactly )?is there (for (us|me) )?to ?do\b", q, re.I):
         return "scope"
-    if INVESTIGATE.search(q) or (len(q) > 350 and TICKET.search(q)):
+    if INVESTIGATE.search(q):
         return "investigate"
     if is_change_request(q) and not RULES[1][1].search(q):
-        return "change"
+        files = {m.group(0) for m in FILE_PATH.finditer(q)}
+        return "build" if len(q) > 280 or len(files) >= 2 else "change"
+    if len(q) > 350 and TICKET.search(q):
+        return "investigate"
     for intent, rx in RULES:
         if rx.search(q):
             if intent == "gap" and re.search(r"\bwhere\b", q, re.I):
@@ -253,6 +267,9 @@ async def gather(turn: Turn, runner: Any, settings: Any) -> AsyncIterator[Part]:
     if turn.intent == "investigate":
         async for part in _investigate(turn, runner):
             yield part
+    if turn.intent == "build":
+        async for part in _build(turn, runner):
+            yield part
 
 
 async def _investigate(turn: Turn, runner: Any) -> AsyncIterator[Part]:
@@ -267,6 +284,36 @@ async def _investigate(turn: Turn, runner: Any) -> AsyncIterator[Part]:
             yield Part("progress", describe_investigation_stage(entry))
     turn.investigation = work.result()
     turn.steps += len(turn.investigation.stages)
+
+
+async def _build(turn: Turn, runner: Any) -> AsyncIterator[Part]:
+    """A feature built by the coordinator: one worker per repository, each step reported."""
+    known = {r.name: r.root for r in get_repository_directory(runner.settings).all()}
+    queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+    work = asyncio.create_task(build_feature(
+        turn.question, known, router=runner.router, home=runner.settings.home,
+        decider=decider_for(runner), listener=queue.put_nowait))
+    while not (work.done() and queue.empty()):
+        with contextlib.suppress(TimeoutError):
+            entry = await asyncio.wait_for(queue.get(), 0.5)
+            yield Part("progress", describe_build_stage(entry))
+    turn.build = work.result()
+    turn.steps += len(turn.build.stages)
+
+
+def describe_build_stage(entry: dict[str, Any]) -> str:
+    name = entry.get("stage")
+    if name == "investigate":
+        return f"Investigated: {', '.join(entry.get('repos', [])) or 'no repository'}"
+    if name == "plan":
+        return f"Planned {entry.get('steps', 0)} steps"
+    if name == "acceptance":
+        return "Wrote acceptance tests for " + (", ".join(entry.get("written", [])) or "none")
+    if name == "step":
+        return f"Step {entry.get('id')} in {entry.get('repo')}: {entry.get('status')}"
+    if name == "accept":
+        return f"Acceptance in {entry.get('repo')}: {'pass' if entry.get('passes') else 'fail'}"
+    return "Verified every repository"
 
 
 def describe_investigation_stage(entry: dict[str, Any]) -> str:
@@ -496,6 +543,10 @@ async def _respond(messages: list[Any], runner: Any, settings: Any) -> AsyncIter
     if turn.intent == "continue":
         took = f"*Worked for {time.time() - started:.0f}s*"
         yield Part("answer", f"{took}\n\n{_continuation(turn, runner)}")
+        return
+    if turn.build is not None:
+        took = f"*Worked for {time.time() - started:.0f}s*"
+        yield Part("answer", f"{took}\n\n{turn.build.markdown()}")
         return
     if turn.investigation is not None:
         took = f"*Worked for {time.time() - started:.0f}s*"

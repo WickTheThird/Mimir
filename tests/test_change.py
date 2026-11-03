@@ -10,6 +10,7 @@ import pytest
 from mimir.agent.procedure import Report
 from mimir.api.assistant import respond, rule_intent
 from mimir.api.change import Change, change_markdown, is_change_request
+from mimir.eval.builds import load as load_builds
 from mimir.eval.tasks import build_project, load_tasks
 from mimir.llm.base import ChatResponse, LLMMessage
 from mimir.tools.repo import get_repository_directory, reset_repository_directory
@@ -133,3 +134,11 @@ def test_investigation_requests_have_their_own_kind(text, kind):
 def test_a_long_thread_asking_what_to_reply_is_not_an_investigation():
     thread = "Here is the whole thread from Slack about the migration. " * 8
     assert rule_intent(thread + " what should i reply to him", False) != "investigate"
+
+
+def test_feature_requests_are_built_and_small_changes_stay_changes():
+    kinds = {c.id: rule_intent(c.request, False) for c in load_builds()}
+    assert kinds["build-credit-notes"] == "build"
+    assert kinds["build-cross-repo-balance"] == "build"
+    assert rule_intent("add total_vat to totals.py and show it in render.py", False) == "build"
+    assert rule_intent("fix the VAT bug in tax.py", False) == "change"

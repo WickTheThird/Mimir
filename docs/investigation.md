@@ -86,3 +86,12 @@ eleven seconds: it found `messaging-outbound` deprecated and moved to
 `messaging-monorepo/services/messaging-outbound`, the route at
 `setup.py:102`, the three `number_blocks` indexes from the schema file, and
 that `filter[to]` and `block_id` do not exist in production code.
+
+### Your own repositories
+
+`mimir bench-dig --real`: eleven questions over messaging-ai-agents, mimir,
+messaging-whatsapp, messaging-outbound and messaging-monorepo, each expected
+fact checked by hand with `git grep` at origin before MIMIR ran: 10/11 with
+no model at all, each in under half a second. The miss was a bug in reading
+the question (possessive apostrophes treated as quotes), since fixed, so
+this set is now spent.

@@ -19,7 +19,8 @@ from rich.text import Text
 
 from mimir import __version__
 from mimir.api.assistant import RULES, rule_intent
-from mimir.api.change import task_name
+from mimir.api.change import decider_for, task_name
+from mimir.build.run import build as build_feature
 from mimir.cli import render
 from mimir.cli.approvals import attach_cli_approvals
 from mimir.cli.coding import (
@@ -31,6 +32,7 @@ from mimir.cli.coding import (
 from mimir.config import get_settings
 from mimir.graph.runner import EventType, InvestigationRunner
 from mimir.graph.triage import Triage, triage
+from mimir.investigate.run import investigate as investigate_code
 from mimir.knowledge.sweep import continuation, profile_markdown, project_for, refresh
 from mimir.logging import configure_logging, get_logger
 from mimir.models.state import EnvironmentContext, InvestigationState
@@ -70,6 +72,8 @@ SLASH_COMMANDS = {
     "/continue": "where you left off in this directory, from your sessions and memory",
     "/profile": "what the startup sweep learned about how you work",
     "/sweep": "read memory, sessions and history again",
+    "/dig": "investigate a request or ticket against the code, /dig <request>",
+    "/build": "build a feature across repositories, /build <feature>",
     "/sessions": "list past conversations, most recent first",
     "/open": "reopen a past conversation, /open <id>",
     "/session": "show the current session id and summary",
@@ -189,6 +193,10 @@ async def run_repl(console: Console) -> None:
                 console.print(Text("started a new session", style="dim"))
             elif action == "sweep":
                 await _load_operator(console, runner, settings)
+            elif isinstance(action, tuple) and action[0] == "dig":
+                await _run_interruptibly(_dig(console, runner, action[1]))
+            elif isinstance(action, tuple) and action[0] == "build":
+                await _run_interruptibly(_build(console, runner, action[1]))
             elif isinstance(action, AgentView):
                 coding = action
             elif action == "done":
@@ -206,6 +214,9 @@ async def run_repl(console: Console) -> None:
             continue
 
         intent = rule_intent(line, state is not None)
+        if intent == "investigate":
+            await _run_interruptibly(_dig(console, runner, line))
+            continue
         if intent == "continue":
             profile = getattr(runner, "operator_profile", None) or {}
             console.print(Markdown(continuation(profile, Path.cwd())))
@@ -234,6 +245,32 @@ async def run_repl(console: Console) -> None:
         _close_coding(coding, settings)
     await runner.aclose()
     console.print(Text("bye", style="dim"))
+
+
+def _known_repos(runner: Any) -> dict[str, Path]:
+    _checkout_repo(runner)
+    return {r.name: r.root for r in get_repository_directory(runner.settings).all()}
+
+
+def _stage_printer(console: Console) -> Any:
+    def show(entry: dict[str, Any]) -> None:
+        detail = {k: v for k, v in entry.items() if k not in ("stage", "seconds")}
+        console.print(Text(f"  {entry['stage']} {entry['seconds']}s {detail}"[:200], style="dim"))
+
+    return show
+
+
+async def _dig(console: Console, runner: Any, request: str) -> None:
+    result = await investigate_code(request, _known_repos(runner), router=runner.router,
+                                    listener=_stage_printer(console))
+    console.print(Markdown(result.markdown()))
+
+
+async def _build(console: Console, runner: Any, request: str) -> None:
+    result = await build_feature(request, _known_repos(runner), router=runner.router,
+                                 home=runner.settings.home, decider=decider_for(runner),
+                                 listener=_stage_printer(console))
+    console.print(Markdown(result.markdown()))
 
 
 def _names_a_skill(line: str, runner: Any) -> bool:
@@ -472,6 +509,11 @@ def _handle_slash(
             console.print(Text("no profile yet: /sweep reads memory and sessions", style="dim"))
     elif command == "/sweep":
         return "sweep"
+    elif command in ("/dig", "/build"):
+        if not argument:
+            console.print(Text(f"say what to {command[1:]}: {command} <request>", style="yellow"))
+            return None
+        return (command[1:], argument)
     elif command == "/session":
         if state:
             console.print(render.render_session_summary(state))

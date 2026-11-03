@@ -361,6 +361,7 @@ def dig(
 def bench_dig(
     model: str = typer.Option("", "--model", help="Run planning and summaries on this model."),
     rules_only: bool = typer.Option(False, "--rules-only", help="No model at all."),
+    real: bool = typer.Option(False, "--real", help="The cases over your own repositories."),
     out: Path | None = typer.Option(None, "--out", help="Write results as JSON here."),
 ) -> None:
     """Run the investigation benchmark and grade each case by the claims it establishes."""
@@ -369,9 +370,13 @@ def bench_dig(
         if model and profile.alias != "embed":
             profile.model = model
     runner = _build_runner(quiet=True)
-    names, cases = investigation_bench.load()
-    base = settings.home / "bench-dig"
-    known = investigation_bench.build_repos(names, base)
+    if real:
+        names, cases = investigation_bench.load(investigation_bench.REAL)
+        everything = {r.name: r.root for r in get_repository_directory(settings).all()}
+        known = {n: everything[n] for n in names if n in everything}
+    else:
+        names, cases = investigation_bench.load()
+        known = investigation_bench.build_repos(names, settings.home / "bench-dig")
     used = model or settings.models.profiles[settings.models.routing.default].model
     results: list[Any] = []
 

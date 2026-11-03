@@ -78,7 +78,8 @@ def test_a_called_function_exported_elsewhere_is_imported_by_code(tmp_path):
     target.write_text(
         target.read_text().replace(
             "    return this.lines.reduce((sum, l) => sum + l.unitMinor, 0);",
-            '    return applyCode(this.lines.reduce((sum, l) => sum + l.unitMinor * l.qty, 0), "x");',
+            "    return applyCode("
+            'this.lines.reduce((sum, l) => sum + l.unitMinor * l.qty, 0), "x");',
         )
     )
     assert add_missing_imports(root, ["src/cart.ts"]) == [

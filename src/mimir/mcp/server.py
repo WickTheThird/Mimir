@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 import re
+from pathlib import Path
 from typing import Any
 
 from mimir.agent.loop import AgentEventType, CodingAgent
 from mimir.agent.plan import plan_steps, run_plan
 from mimir.agent.procedure import run_procedure
 from mimir.api.change import decider_for
+from mimir.build.run import build as build_feature_run
 from mimir.eval.coding import worktree_diff
+from mimir.investigate.run import investigate as investigate_code_run
 from mimir.logging import get_logger
 from mimir.tools.repo import get_repository_directory
 from mimir.worktree import WorktreeError, WorktreeManager
@@ -132,6 +135,24 @@ async def investigate_impl(
         question, environment=_environment(context, namespace), interface="mcp"
     )
     return _answer_view(state)
+
+
+def _known() -> dict[str, Path]:
+    runner = _get_runner()
+    return {r.name: r.root for r in get_repository_directory(runner.settings).all()}
+
+
+async def investigate_code_impl(request: str, fetch: bool = False) -> dict[str, Any]:
+    runner = _get_runner()
+    result = await investigate_code_run(request, _known(), router=runner.router, fetch=fetch)
+    return {**result.as_dict(), "report": result.markdown()}
+
+
+async def build_feature_impl(request: str) -> dict[str, Any]:
+    runner = _get_runner()
+    result = await build_feature_run(request, _known(), router=runner.router,
+                                     home=runner.settings.home, decider=decider_for(runner))
+    return {**result.as_dict(), "report": result.markdown()}
 
 
 async def code_task_impl(
@@ -323,6 +344,18 @@ def build_server() -> Any:
     ) -> dict[str, Any]:
         """Investigate an operational question with evidence."""
         return await investigate_impl(question, context, namespace)
+
+    @server.tool()
+    async def investigate_code(request: str, fetch: bool = False) -> dict[str, Any]:
+        """Check a request, ticket or question against the code: what exists, what it assumes
+        that does not, where it lives at origin/main, with every claim cited and graded."""
+        return await investigate_code_impl(request, fetch)
+
+    @server.tool()
+    async def build_feature(request: str) -> dict[str, Any]:
+        """Build a feature across repositories: investigate, plan steps, one worker per
+        repository in its own worktree, acceptance tests first, and a report with diffs."""
+        return await build_feature_impl(request)
 
     @server.tool()
     async def code_task(

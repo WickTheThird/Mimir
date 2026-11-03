@@ -1,4 +1,4 @@
-"""Feature benchmark: multi-step and cross-repository features, graded by hidden tests in each repo."""
+"""Feature benchmark: multi-step and cross-repository features, graded by hidden tests."""
 
 from __future__ import annotations
 

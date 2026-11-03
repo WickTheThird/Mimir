@@ -16,6 +16,7 @@ from mimir.investigate.claims import Claim, Investigation
 from mimir.investigate.run import investigate
 
 CORPUS = Path(__file__).parent / "corpus" / "investigations.yaml"
+REAL = Path(__file__).parent / "corpus" / "investigations_real.yaml"
 PROJECTS = Path(__file__).parent / "corpus" / "projects"
 
 
@@ -125,4 +126,4 @@ def to_json(results: list[dict[str, Any]], model: str) -> str:
     )
 
 
-__all__ = ["Case", "build_repos", "grade", "load", "matches", "run_case", "to_json"]
+__all__ = ["REAL", "Case", "build_repos", "grade", "load", "matches", "run_case", "to_json"]

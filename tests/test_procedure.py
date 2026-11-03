@@ -517,3 +517,8 @@ def test_only_names_written_as_code_count_as_new():
 def test_route_placeholders_are_not_names_to_define():
     text = "Export balancePath(accountId) that returns /v1/accounts/{account_id}/balance."
     assert identifiers(text) == ["balancePath", "accountId"]
+
+
+def test_possessives_are_not_quotes():
+    text = "Reuse mimir's existing RateLimiter class for the MCP server's investigate tool."
+    assert "RateLimiter" in identifiers(text)

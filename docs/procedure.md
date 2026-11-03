@@ -162,3 +162,24 @@ The free loop also showed why it cannot be trusted with tests: it chose a
 Rust test command in a Python repository and, with `HOME` set to the
 worktree, installed a Rust toolchain into the change. Test processes now
 get a home beside the worktree (`home_for`).
+
+### Features and the final round, 2026-11-03
+
+Feature benchmark (`mimir bench-build`, four features with hidden tests in
+every repository they touch):
+
+| | 30B coder | 7B coder |
+|---|---|---|
+| credit notes, three files | pass | fail |
+| Go voiding, a field that breaks old tests | pass | pass |
+| TypeScript coupons, a cross-module import | pass | pass |
+| balance across two repositories | pass | pass |
+| total | 4/4 | 3/4 |
+
+The builder took the 30B from 1/4 to 4/4 over the day; every step of the
+way was a bug in code, not the model (see docs/build.md).
+
+Single-task coding on the 30B after all the builder's changes to the
+procedure, to check nothing regressed: Python 19/20, held-out 8/10 and
+7/10, Go 9/10, TypeScript 7/8, all within the run-to-run noise of the
+earlier numbers.
