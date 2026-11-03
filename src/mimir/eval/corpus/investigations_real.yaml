@@ -1,0 +1,58 @@
+real: true
+repos: [messaging-ai-agents, mimir, messaging-whatsapp, messaging-outbound, messaging-monorepo]
+cases:
+  - id: real-ai-deny-list
+    question: "Extend the existing _HARD_DENY_TOKENS in messaging-ai-agents so the kubectl reviewer also blocks cordon."
+    expect:
+      - {check: symbol, about: _HARD_DENY_TOKENS, verdict: holds, cites: messaging_agents/platform/safety_reviewer.py}
+
+  - id: real-ai-prepare-threshold
+    question: "Keep the checkpointer's prepare_threshold in messaging-ai-agents and add a max_lifetime to its pool."
+    expect:
+      - {about: prepare_threshold, verdict: holds, cites: messaging_agents/platform/langgraph.py}
+
+  - id: real-ai-missing-cache
+    question: "In messaging-ai-agents, reuse the existing InvoiceCache to memoise triage results."
+    expect:
+      - {check: symbol, about: InvoiceCache, verdict: absent, contradicts: true}
+
+  - id: real-ai-setting
+    question: "Lower the default triage_confidence_threshold in messaging-ai-agents."
+    expect:
+      - {check: symbol, about: triage_confidence_threshold, verdict: holds, cites: messaging_agents/platform/settings.py}
+
+  - id: real-mimir-rounds
+    question: "Raise MAX_ROUNDS in mimir's coding procedure from 3 to 4."
+    expect:
+      - {check: symbol, about: MAX_ROUNDS, verdict: holds, cites: src/mimir/agent/procedure.py}
+
+  - id: real-mimir-rate-limiter
+    question: "Reuse mimir's existing RateLimiter class for the MCP server's investigate tool."
+    expect:
+      - {check: symbol, about: RateLimiter, verdict: holds, cites: src/mimir/api/auth.py}
+
+  - id: real-mimir-field
+    question: "Use the existing ApiKeyEntry.revoked field in mimir to hide revoked keys from listings."
+    expect:
+      - {check: field, about: revoked, verdict: holds, cites: src/mimir/config.py}
+
+  - id: real-whatsapp-literal
+    question: "Where does messaging-whatsapp handle FINISH_WHATSAPP_BUSINESS_APP_ONBOARDING?"
+    expect:
+      - {about: FINISH_WHATSAPP_BUSINESS_APP_ONBOARDING, verdict: holds, cites: internal/http/signup.go}
+
+  - id: real-whatsapp-symbol
+    question: "In messaging-whatsapp, page through signups with the existing FetchSignupEventsFiltered."
+    expect:
+      - {check: symbol, about: FetchSignupEventsFiltered, verdict: holds, cites: internal/db/storage.go}
+
+  - id: real-moved-repo
+    question: "Bound the messaging_optouts list endpoint in messaging-outbound."
+    expect:
+      - {check: repo, about: messaging-outbound, verdict: differs}
+      - {about: messaging_optouts, verdict: holds, cites: setup.py, repo: messaging-monorepo}
+
+  - id: real-index
+    question: "Lookups on the number_blocks table (user_id, receiving_num) in messaging-monorepo must stay index-backed."
+    expect:
+      - {check: index, about: number_blocks, verdict: holds}
