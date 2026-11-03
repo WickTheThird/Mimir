@@ -9,6 +9,7 @@ import difflib
 import itertools
 import json
 import keyword
+import os
 import re
 import shutil
 import subprocess
@@ -48,6 +49,9 @@ FRAME = re.compile(
     r'File "([^"]+)", line (\d+)|(?<![\w/.-])([\w./-]+\.(?:py|go|ts|tsx|js|rb|rs)):(\d+)'
 )
 PATH_WORD = re.compile(r"(?<![\w/.-])([\w/.-]+\.(?:py|go|ts|tsx|js|rb|rs|java|kt))\b")
+COMPILE_ERROR = re.compile(
+    r"^\s*(?:# \S+\s+)?([\w./-]+\.(?:go|rs|ts|tsx|java|kt|swift)):\d+(?::\d+)?:", re.M
+)
 BUILD_FAILED = re.compile(r"^FAIL\s+(\S+)\s+\[(?:build|setup) failed\]", re.M)
 FAILED = re.compile(
     r"^(?:FAILED|ERROR) (\S+)|^\s*--- FAIL: (\S+)|^test (\S+) \.\.\. FAILED|^not ok \d+ - (.+)$",
@@ -386,11 +390,23 @@ KEYWORDS = (
 )
 
 
+STATEMENTS = frozenset(
+    ("if", "for", "while", "switch", "catch", "return", "function", "else", "do")
+)
+
+
 def defines(text: str, word: str) -> bool:
     name = re.escape(word)
     keyword_form = rf"{MODIFIERS}{KEYWORDS}\s+{name}\b"
     method_form = rf"^\s*func\s*\([^)]*\)\s*{name}\b"
-    pattern = rf"{keyword_form}|{method_form}|^\s*{name}\s*[:=]"
+    member_form = (
+        rf"^\s*(?:(?:public|private|protected|static|async|override|readonly|get|set|"
+        rf"final|abstract|synchronized)\s+)*(?:[\w<>\[\],.?]+\s+)?{name}\s*\([^)]*\)\s*"
+        rf"(?::\s*[^{{=;]+)?\s*(?:throws\s+[\w.,\s]+)?\{{"
+    )
+    if word in STATEMENTS:
+        return False
+    pattern = rf"{keyword_form}|{method_form}|{member_form}|^\s*{name}\s*[:=]"
     return bool(re.search(pattern, text))
 
 
@@ -538,7 +554,7 @@ def locate(root: Path, instruction: str, baseline: TestRun) -> Located:
             continue
         hits = _grep_word(root, word)
         if not hits:
-            if written_as_code(instruction, word):
+            if written_as_code(instruction, word) and not mentioned_anywhere(root, word):
                 new_names.append(word)
             continue
         defined = {p for p, _, text in hits if defines(text, word)}
@@ -801,8 +817,13 @@ def _prompt(
     run: TestRun,
     feedback: list[str],
     round_number: int,
+    context: str = "",
 ) -> str:
     parts = [f"Task:\n{instruction.strip()}\n"]
+    if context:
+        parts.append(
+            f"Context, for understanding only; do just the task above:\n{context.strip()}\n"
+        )
     if run.failing:
         label = "Tests failing before any change" if round_number == 1 else "Tests failing now"
         parts.append(f"{label}: {', '.join(run.failing[:8])}\n{failure_excerpt(run.output)}\n")
@@ -1209,12 +1230,35 @@ def drop_noise(root: Path, changed: list[str], start: dict[str, str | None]) -> 
     return kept
 
 
+def mentioned_anywhere(root: Path, word: str) -> bool:
+    """Whether the repository mentions the word in any file at all, schema and config included."""
+    out = _git(root, "grep", "-l", "-w", "-F", "--untracked", "-I", "-e", word)
+    return bool(out.strip())
+
+
+def _function_or_type(root: Path, path: str, word: str) -> bool:
+    language = language_of(path)
+    if language is None or not (root / path).exists():
+        return False
+    text = (root / path).read_text(encoding="utf-8", errors="replace")
+    return any(
+        (d.name == word or d.name.endswith("." + word)) and d.kind in ("function", "type")
+        for d in syntax_definitions(text, language)
+    )
+
+
 def named_definitions(root: Path, instruction: str) -> list[tuple[str, str]]:
+    """The functions and types the task names: the ones a correct change is expected to touch."""
     names = set(identifiers(instruction))
     found = []
     for word in sorted(names):
         for path, _, text in _grep_word(root, word):
-            if language_of(path) and not is_test(path) and defines(text, word):
+            if (
+                language_of(path)
+                and not is_test(path)
+                and defines(text, word)
+                and _function_or_type(root, path, word)
+            ):
                 found.append((path, word))
     return list(dict.fromkeys(found))
 
@@ -1403,9 +1447,93 @@ def tidy_go(root: Path, changed: list[str], start: dict[str, str | None]) -> Non
             )
 
 
+JS_LANGUAGES = ("typescript", "tsx", "javascript")
+
+
+def _js_declared_and_called(text: str, language: str) -> tuple[set[str], set[str]]:
+    tree = syntax_parse(text, language)
+    declared: set[str] = set()
+    called: set[str] = set()
+    stack = [tree.root_node]
+    while stack:
+        node = stack.pop()
+        if node.type in ("import_specifier", "namespace_import", "import_clause"):
+            declared |= {c.text.decode() for c in node.named_children if c.type == "identifier"}
+        name = node.child_by_field_name("name")
+        if name is not None and node.type in (
+            "function_declaration",
+            "class_declaration",
+            "variable_declarator",
+            "method_definition",
+            "interface_declaration",
+            "type_alias_declaration",
+            "required_parameter",
+            "optional_parameter",
+        ):
+            declared.add(name.text.decode())
+        if (
+            node.type == "identifier"
+            and node.parent is not None
+            and node.parent.type in ("formal_parameters", "required_parameter", "arrow_function")
+        ):
+            declared.add(node.text.decode())
+        if node.type in ("call_expression", "new_expression"):
+            callee = node.child_by_field_name("function") or node.child_by_field_name("constructor")
+            if callee is not None and callee.type == "identifier":
+                called.add(callee.text.decode())
+        stack.extend(node.children)
+    return declared, called
+
+
+def _js_import_line(root: Path, path: str, name: str) -> str | None:
+    pattern = (
+        rf"export[[:space:]]+(default[[:space:]]+)?(async[[:space:]]+)?"
+        rf"(function|class|const|let|interface|type)[[:space:]]+{name}([^A-Za-z0-9_]|$)"
+    )
+    out = _git(root, "grep", "-l", "-E", "--untracked", "-e", pattern)
+    homes = [
+        h
+        for h in out.splitlines()
+        if h != path and language_of(h) in JS_LANGUAGES and not is_test(h)
+    ]
+    if len(homes) != 1:
+        return None
+    relative = os.path.relpath(Path(homes[0]), Path(path).parent).replace(os.sep, "/")
+    relative = relative if relative.startswith(".") else f"./{relative}"
+    imports = _git(root, "grep", "-h", "-F", "--untracked", "-e", "from ").splitlines()
+    keeps_suffix = any(
+        re.search(r"""from\s+['"]\.{1,2}/[^'"]+\.(?:ts|js)['"]""", line) for line in imports
+    )
+    if not keeps_suffix:
+        relative = re.sub(r"\.(tsx?|jsx?|mjs)$", "", relative)
+    return f'import {{ {name} }} from "{relative}";'
+
+
+def _add_js_imports(root: Path, path: str) -> list[str]:
+    language = language_of(path) or ""
+    text = (root / path).read_text(encoding="utf-8")
+    declared, called = _js_declared_and_called(text, language)
+    lines = [
+        line for name in sorted(called - declared) if (line := _js_import_line(root, path, name))
+    ]
+    if not lines:
+        return []
+    existing = text.splitlines()
+    last = max((i for i, line in enumerate(existing) if line.startswith("import ")), default=-1)
+    gap = [] if last >= 0 else [""]
+    existing[last + 1 : last + 1] = lines + gap
+    (root / path).write_text(
+        "\n".join(existing) + ("\n" if text.endswith("\n") else ""), encoding="utf-8"
+    )
+    return [f"{path}: {line}" for line in lines]
+
+
 def add_missing_imports(root: Path, changed: list[str]) -> list[str]:
     added = []
     for path in changed:
+        if language_of(path) in JS_LANGUAGES and (root / path).exists():
+            added += _add_js_imports(root, path)
+            continue
         if not path.endswith(".py") or not (root / path).exists():
             continue
         text = (root / path).read_text(encoding="utf-8")
@@ -1446,8 +1574,26 @@ def changed_paths(root: Path) -> list[str]:
     return [p for p in _git(root, "diff", "--name-only").splitlines() if p]
 
 
+def defined_in_tree(root: Path, name: str) -> bool:
+    """Whether any source file defines the name, by its syntax tree, falling back to the pattern."""
+    hits = _grep_word(root, name)
+    if any(defines(text, name) for _, _, text in hits):
+        return True
+    for path in dict.fromkeys(p for p, _, _ in hits):
+        language = language_of(path)
+        if language is None or not (root / path).exists():
+            continue
+        text = (root / path).read_text(encoding="utf-8", errors="replace")
+        if any(
+            d.name == name or d.name.endswith("." + name)
+            for d in syntax_definitions(text, language)
+        ):
+            return True
+    return False
+
+
 def _undefined(root: Path, names: list[str]) -> list[str]:
-    return [n for n in names if not any(defines(text, n) for _, _, text in _grep_word(root, n))]
+    return [n for n in names if not defined_in_tree(root, n)]
 
 
 def with_extra_test(command: str, path: Path) -> str:
@@ -1577,6 +1723,64 @@ async def probe_go(
     return None
 
 
+TS_PROBE_SYSTEM = """You write one test for Node's built-in runner that passes only when the task is done.
+
+Import test from "node:test" and assert from "node:assert/strict", and import
+what it needs from the project with relative paths exactly as the existing
+tests do. Build any values inline. Assert the behaviour the task asks for,
+using the values the task gives. Reply with JSON: {"test": "<the complete file>"}."""
+
+
+async def probe_ts(
+    router: Any, root: Path, instruction: str, located: Located, python: str
+) -> bool | None:
+    """The probe for TypeScript and JavaScript: a temporary test run once with Node, then removed."""
+    files = [p for p in located.editable if language_of(p) in JS_LANGUAGES]
+    if not files:
+        return None
+    tests = sorted(p for p in tracked_files(root) if is_test(p) and language_of(p) in JS_LANGUAGES)
+    folder = str(Path(tests[0]).parent) if tests else str(Path(files[0]).parent)
+    example = (
+        (root / tests[0]).read_text(encoding="utf-8", errors="replace")[:1500] if tests else ""
+    )
+    suffix = ".test.ts" if files[0].endswith((".ts", ".tsx")) else ".test.js"
+    target = root / folder / f"mimir_probe{suffix}"
+    prompt = (
+        f"Task:\n{instruction}\n\nThe test goes at {target.relative_to(root)}.\n\n"
+        f"Existing test:\n{example}\n\nCode:\n" + "\n".join(_show(root, p) for p in files)
+    )
+    try:
+        replies = await _ask(router, TS_PROBE_SYSTEM, prompt, PROBE_SCHEMA, "test", 0.0)
+    except (ModelError, ValueError):
+        return None
+    source = replies[0] if replies and isinstance(replies[0], str) else ""
+    language = "typescript" if suffix == ".test.ts" else "javascript"
+    if "node:test" not in source or syntax_problems(source, language):
+        return None
+    given = _given_values(instruction)
+    if given and not any(value in source for value in given):
+        return None
+    defined = {
+        d.name.split(".")[-1]
+        for p in files
+        for d in syntax_definitions((root / p).read_text(encoding="utf-8"), language_of(p) or "")
+    }
+    if not any(re.search(rf"\b{re.escape(n)}\b", source) for n in defined):
+        return None
+    target.write_text(source, encoding="utf-8")
+    try:
+        run = await asyncio.to_thread(
+            run_suite, root, f"node --test --test-reporter=tap {target.relative_to(root)}", python
+        )
+    finally:
+        target.unlink(missing_ok=True)
+    if run.passed:
+        return True
+    if run.failing and ("AssertionError" in run.output or "ERR_ASSERTION" in run.output):
+        return False
+    return None
+
+
 async def _already_done(decider: Any, instruction: str, root: Path, located: Located) -> bool:
     if decider is None or not getattr(decider, "available", False) or located.new_names:
         return False
@@ -1652,6 +1856,7 @@ async def run_procedure(
     decider: Any = None,
     max_rounds: int = MAX_ROUNDS,
     listener: Callable[[dict[str, Any]], None] | None = None,
+    context: str = "",
 ) -> Report:
     """Carry one coding task through the procedure inside a worktree."""
     root = Path(root)
@@ -1737,6 +1942,8 @@ async def run_procedure(
             probe = await probe_test(router, root, instruction, located, python)
         elif not located.new_names and command.startswith("go test"):
             probe = await probe_go(router, root, instruction, located, python)
+        elif not located.new_names and command.startswith(("npm", "node", "npx", "yarn", "pnpm")):
+            probe = await probe_ts(router, root, instruction, located, python)
         done = probe is True or (
             probe is None and await _already_done(decider, instruction, root, located)
         )
@@ -1753,7 +1960,7 @@ async def run_procedure(
     best: Candidate | None = None
     for round_number in range(1, max_rounds + 1):
         report.rounds = round_number
-        prompt = _prompt(root, instruction, located, editable, run, feedback, round_number)
+        prompt = _prompt(root, instruction, located, editable, run, feedback, round_number, context)
         tried: list[Candidate] = []
         problems_seen: list[str] = []
         no_change = 0
@@ -1908,6 +2115,19 @@ async def run_procedure(
             feedback.append(
                 "the task names " + ", ".join(base.missing) + " but nothing defines it yet"
             )
+        for blamed in COMPILE_ERROR.findall(run.output):
+            if (
+                not report.failing_before
+                and is_test(blamed)
+                and blamed not in editable
+                and (root / blamed).exists()
+                and blamed not in protected
+            ):
+                editable.append(blamed)
+                feedback.append(
+                    f"{blamed} no longer compiles after the change; it passed "
+                    "before, so update it to fit the change"
+                )
         for test_id in run.failing:
             test_path = file_of_test(root, test_id, known) or test_id.partition("::")[0]
             if (

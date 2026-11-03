@@ -16,9 +16,12 @@ from rich.table import Table
 from rich.text import Text
 
 from mimir import __version__
+from mimir.api.change import decider_for
+from mimir.build.run import build as build_feature
 from mimir.cli import render
 from mimir.cli.approvals import attach_cli_approvals
 from mimir.config import get_settings, reset_settings_cache
+from mimir.eval import builds as build_bench
 from mimir.eval import investigations as investigation_bench
 from mimir.eval import tasks as coding_tasks
 from mimir.graph.runner import EventType, InvestigationRunner, RunEvent
@@ -385,6 +388,60 @@ def bench_dig(
     _run(go())
     console.print(f"{sum(r['passed'] for r in results)}/{len(results)} passed on "
                   f"{'rules only' if rules_only else used}")
+
+
+@app.command("build")
+def build_command(
+    request: str = typer.Argument(..., help="The feature, as you would put it in a ticket."),
+    as_json: bool = typer.Option(False, "--json", help="Print the build as JSON."),
+) -> None:
+    """Build a feature across repositories: investigate, plan steps, one worker per repository."""
+    runner = _build_runner(quiet=True)
+    known = {r.name: r.root for r in get_repository_directory(runner.settings).all()}
+
+    def show_stage(entry: dict[str, Any]) -> None:
+        detail = {k: v for k, v in entry.items() if k not in ("stage", "seconds")}
+        console.print(Text(f"{entry['stage']} {entry['seconds']}s {detail}", style="dim"))
+
+    result = _run(build_feature(request, known, router=runner.router, home=runner.settings.home,
+                                decider=decider_for(runner), listener=show_stage))
+    if as_json:
+        console.print_json(json.dumps(result.as_dict(), default=str))
+    else:
+        console.print(Markdown(result.markdown()))
+
+
+@app.command("bench-build")
+def bench_build(
+    model: str = typer.Option("", "--model", help="Run every role on this model."),
+    only: str = typer.Option("", "--only", help="Comma-separated case ids."),
+    out: Path | None = typer.Option(None, "--out", help="Write results as JSON here."),
+) -> None:
+    """Run the feature benchmark: multi-step and cross-repository, graded by hidden tests."""
+    settings = get_settings()
+    for profile in settings.models.profiles.values():
+        if model and profile.alias != "embed":
+            profile.model = model
+    runner = _build_runner(quiet=True)
+    wanted = {i.strip() for i in only.split(",") if i.strip()}
+    cases = [c for c in build_bench.load() if not wanted or c.id in wanted]
+    base = settings.home / "bench-build"
+    used = model or settings.models.profiles[settings.models.routing.default].model
+    results: list[Any] = []
+
+    async def go() -> None:
+        for case in cases:
+            result = await build_bench.run_case(case, base, runner.router, settings.home)
+            results.append(result)
+            mark = "[green]pass[/green]" if result["passed"] else "[red]FAIL[/red]"
+            steps = result["build"]["steps"]
+            landed = sum(s["status"] == "done" for s in steps)
+            console.print(f"{mark} {case.id} {result['seconds']}s, {landed}/{len(steps)} steps")
+            if out:
+                out.write_text(build_bench.to_json(results, used), encoding="utf-8")
+
+    _run(go())
+    console.print(f"{sum(r['passed'] for r in results)}/{len(results)} passed on {used}")
 
 
 @app.command()
@@ -1002,12 +1059,10 @@ def serve(
 @keys_app.command("create")
 def keys_create(label: str = typer.Option("", "--label")) -> None:
     """Generate an API key for non-loopback access (ADR 16.1)."""
-    from mimir.api.auth import generate_api_key
-    from mimir.cli.init import update_config
-
     import time as _time
 
-    from mimir.api.auth import key_digest
+    from mimir.api.auth import generate_api_key, key_digest
+    from mimir.cli.init import update_config
 
     if not label:
         raise typer.BadParameter("--label is required; keys are revoked by label")

@@ -1,0 +1,173 @@
+cases:
+  - id: build-credit-notes
+    projects: [invoicing]
+    request: >-
+      Add credit notes to invoicing. A CreditNote dataclass in invoicing/models.py with number,
+      invoice_number and amount_minor. next_credit_note_number(year, existing) in
+      invoicing/numbering.py, where credit notes use the CN prefix and their own sequence.
+      render_credit_note(note) in invoicing/render.py that returns
+      "Credit note CN-2026-001 for INV-2026-001: €12.50" for a note of 1250 minor units.
+    hidden_tests:
+      invoicing:
+        tests/test_hidden_credit_notes.py: |
+          from invoicing.models import CreditNote
+          from invoicing.numbering import next_credit_note_number
+          from invoicing.render import render_credit_note
+
+          def test_credit_note_numbers_have_their_own_sequence():
+              assert next_credit_note_number(2026, ["INV-2026-004"]) == "CN-2026-001"
+              assert next_credit_note_number(2026, ["CN-2026-001"]) == "CN-2026-002"
+
+          def test_render_credit_note():
+              note = CreditNote(number="CN-2026-001", invoice_number="INV-2026-001", amount_minor=1250)
+              assert render_credit_note(note) == "Credit note CN-2026-001 for INV-2026-001: €12.50"
+
+  - id: build-go-void
+    projects: [ledger]
+    request: >-
+      Add invoice voiding to the ledger. Invoice gets a Void bool field. Store.Void(number string)
+      error marks an invoice void and returns an error wrapping ErrNotFound when it does not
+      exist. ByCustomer leaves void invoices out. report.Summary adds a last line "Void: N"
+      when the customer has any void invoices.
+    hidden_tests:
+      ledger:
+        store/hidden_void_test.go: |
+          package store
+
+          import (
+          	"errors"
+          	"testing"
+          )
+
+          func TestHiddenVoid(t *testing.T) {
+          	s := New()
+          	_ = s.Add(Invoice{Number: "INV-2026-001", Customer: "Acme", Minor: 100})
+          	_ = s.Add(Invoice{Number: "INV-2026-002", Customer: "Acme", Minor: 200})
+          	if err := s.Void("INV-2026-001"); err != nil {
+          		t.Fatal(err)
+          	}
+          	if got := s.ByCustomer("Acme"); len(got) != 1 || got[0].Number != "INV-2026-002" {
+          		t.Fatalf("got %v", got)
+          	}
+          	if err := s.Void("INV-2026-099"); !errors.Is(err, ErrNotFound) {
+          		t.Fatalf("want ErrNotFound, got %v", err)
+          	}
+          }
+
+  - id: build-ts-coupon
+    projects: [shop]
+    request: >-
+      Add coupons to the shop cart. Cart.applyCoupon(code: string) stores the code,
+      Cart.clearCoupon() removes it, and Cart.total() returns the total after applyCode from
+      src/discount.ts when a coupon is set.
+    hidden_tests:
+      shop:
+        test/hidden_coupon.test.ts: |
+          import { test } from "node:test";
+          import assert from "node:assert/strict";
+          import { Cart } from "../src/cart.ts";
+
+          test("coupons discount the total and can be cleared", () => {
+            const cart = new Cart();
+            cart.add({ sku: "A", unitMinor: 500, qty: 2 });
+            cart.applyCoupon("SAVE10");
+            assert.equal(cart.total(), 900);
+            cart.clearCoupon();
+            assert.equal(cart.total(), 1000);
+          });
+
+  - id: build-cross-repo-balance
+    projects: [accounts, shop]
+    request: >-
+      Add an account balance across accounts and shop. In accounts, add balance(db, account_id)
+      to accounts/payments.py: the sum of amount_minor over the account's payments whose status
+      is "settled", read with db.fetch_all. Add the route "GET /v1/accounts/{account_id}/balance"
+      to ROUTES in accounts/routes.py, mapped to a new account_balance(db, account_id) handler.
+      In shop, add src/api.ts exporting balancePath(accountId: number) that returns the path
+      /v1/accounts/{account_id}/balance for that account.
+    hidden_tests:
+      accounts:
+        tests/test_hidden_balance.py: |
+          from accounts.payments import balance
+          from accounts.routes import ROUTES, account_balance
+
+          class Db:
+              rows = [{"amount_minor": 100, "status": "settled"},
+                      {"amount_minor": 250, "status": "settled"},
+                      {"amount_minor": 999, "status": "failed"}]
+
+              def fetch_all(self, sql, params):
+                  if "settled" in params:
+                      return [r for r in self.rows if r["status"] == "settled"]
+                  return list(self.rows)
+
+          def test_balance_sums_settled_payments():
+              assert balance(Db(), 7) == 350
+              assert account_balance(Db(), 7) == 350
+              assert ROUTES["GET /v1/accounts/{account_id}/balance"] == "account_balance"
+      shop:
+        test/hidden_api.test.ts: |
+          import { test } from "node:test";
+          import assert from "node:assert/strict";
+          import { balancePath } from "../src/api.ts";
+
+          test("balance path", () => {
+            assert.equal(balancePath(42), "/v1/accounts/42/balance");
+          });
+references:
+  build-credit-notes:
+    invoicing:
+      - path: invoicing/models.py
+        find: "@dataclass\nclass Invoice:"
+        replace: "@dataclass\nclass CreditNote:\n    number: str\n    invoice_number: str\n    amount_minor: int\n\n\n@dataclass\nclass Invoice:"
+      - path: invoicing/numbering.py
+        find: '    return f"{prefix}-{year}-{highest + 1:03d}"'
+        replace: "    return f\"{prefix}-{year}-{highest + 1:03d}\"\n\n\ndef next_credit_note_number(year: int, existing: list[str]) -> str:\n    return next_number(\"CN\", year, existing)"
+      - path: invoicing/render.py
+        find: "def legacy_render(invoice: Invoice) -> str:"
+        replace: "def render_credit_note(note) -> str:\n    return f\"Credit note {note.number} for {note.invoice_number}: {format_minor(note.amount_minor)}\"\n\n\ndef legacy_render(invoice: Invoice) -> str:"
+  build-go-void:
+    ledger:
+      - path: store/store.go
+        find: "\tMinor    int64\n}"
+        replace: "\tMinor    int64\n\tVoid     bool\n}"
+      - path: store/store.go
+        find: "\t\tif inv.Customer == customer {"
+        replace: "\t\tif inv.Customer == customer && !inv.Void {"
+      - path: store/store.go
+        find: "// LegacyTotal is deprecated"
+        replace: "// Void marks an invoice void.\nfunc (s *Store) Void(number string) error {\n\tinv, ok := s.byNumber[number]\n\tif !ok {\n\t\treturn fmt.Errorf(\"invoice %s: %w\", number, ErrNotFound)\n\t}\n\tinv.Void = true\n\ts.byNumber[number] = inv\n\treturn nil\n}\n\n// LegacyTotal is deprecated"
+      - path: store/store_test.go
+        find: "[]Invoice{{\"INV-2026-002\", \"Acme\", 500}, {\"INV-2026-001\", \"Acme\", 1000}, {\"INV-2026-003\", \"Bolt\", 250}}"
+        replace: "[]Invoice{{\"INV-2026-002\", \"Acme\", 500, false}, {\"INV-2026-001\", \"Acme\", 1000, false}, {\"INV-2026-003\", \"Bolt\", 250, false}}"
+      - path: store/store_test.go
+        find: "Invoice{\"INV-2026-001\", \"X\", 1}"
+        replace: "Invoice{\"INV-2026-001\", \"X\", 1, false}"
+  build-ts-coupon:
+    shop:
+      - path: src/cart.ts
+        find: "export interface Line {"
+        replace: "import { applyCode } from \"./discount.ts\";\n\nexport interface Line {"
+      - path: src/cart.ts
+        find: "  lines: Line[] = [];\n"
+        replace: "  lines: Line[] = [];\n  coupon: string | null = null;\n\n  applyCoupon(code: string): void {\n    this.coupon = code;\n  }\n\n  clearCoupon(): void {\n    this.coupon = null;\n  }\n"
+      - path: src/cart.ts
+        find: "    return this.lines.reduce((sum, l) => sum + l.unitMinor * l.qty, 0);"
+        replace: "    const total = this.lines.reduce((sum, l) => sum + l.unitMinor * l.qty, 0);\n    return this.coupon ? applyCode(total, this.coupon) : total;"
+  build-cross-repo-balance:
+    accounts:
+      - path: accounts/payments.py
+        find: "def list_payments(db, query: PaymentQuery) -> list[dict]:"
+        replace: "def balance(db, account_id: int) -> int:\n    rows = db.fetch_all(\n        \"SELECT amount_minor FROM payments WHERE account_id = %s AND status = %s\",\n        [account_id, \"settled\"],\n    )\n    return sum(r[\"amount_minor\"] for r in rows)\n\n\ndef list_payments(db, query: PaymentQuery) -> list[dict]:"
+      - path: accounts/routes.py
+        find: "from accounts.payments import PaymentQuery, list_payments"
+        replace: "from accounts.payments import PaymentQuery, balance, list_payments"
+      - path: accounts/routes.py
+        find: '    "GET /v1/accounts/{account_id}/payments": "list_account_payments",'
+        replace: "    \"GET /v1/accounts/{account_id}/payments\": \"list_account_payments\",\n    \"GET /v1/accounts/{account_id}/balance\": \"account_balance\","
+      - path: accounts/routes.py
+        find: "def list_account_payments("
+        replace: "def account_balance(db, account_id: int) -> int:\n    return balance(db, account_id)\n\n\ndef list_account_payments("
+    shop:
+      - path: src/api.ts
+        create: "export function balancePath(accountId: number): string {\n  return `/v1/accounts/${accountId}/balance`;\n}\n"
