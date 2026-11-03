@@ -618,13 +618,14 @@ def written_as_code(text: str, word: str) -> bool:
     return "_" in word.strip("_") or bool(re.search(rf"`{escaped}`|\b{escaped}\s*\(", text))
 
 
+PATHS = re.compile(r"(?<![\w.])/[\w{}/.:<>-]+|\{[\w.]+\}")
 QUOTED = re.compile(r"'[^'\n]*'|\"[^\"\n]*\"")
 
 
 def identifiers(text: str) -> list[str]:
     """Names in the task, leaving out quoted values like 'Hello_World'."""
     found = []
-    for match in IDENT.finditer(QUOTED.sub(" ", text)):
+    for match in IDENT.finditer(PATHS.sub(" ", QUOTED.sub(" ", text))):
         word = next(g for g in match.groups() if g)
         shouted = word.isupper() and "_" not in word and len(word) < 5
         if len(word) >= 3 and word not in KNOWN and not shouted:
@@ -938,7 +939,12 @@ def apply_symbol_changes(root: Path, changes: list[dict[str, Any]]) -> tuple[lis
             lines[start - 1 : end] = reindent(actual, code).splitlines()
         text = "\n".join(lines).rstrip("\n") + "\n"
         for code in tail:
-            text = text.rstrip("\n") + "\n\n\n" + code.rstrip("\n") + "\n"
+            body = text.rstrip("\n")
+            text = (
+                (body + "\n\n\n" if body.strip() else body + ("\n" if body else ""))
+                + code.rstrip("\n")
+                + "\n"
+            )
         if text != target.read_text(encoding="utf-8"):
             target.write_text(text, encoding="utf-8")
             changed.append(path)

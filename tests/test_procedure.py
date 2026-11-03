@@ -512,3 +512,8 @@ def test_only_names_written_as_code_count_as_new():
     assert written_as_code("Introduce DEFAULT_LIMIT set to 2", "DEFAULT_LIMIT")
     assert written_as_code("Add `totalVat` to totals", "totalVat")
     assert not written_as_code("Support iPhone users in the cart", "iPhone")
+
+
+def test_route_placeholders_are_not_names_to_define():
+    text = "Export balancePath(accountId) that returns /v1/accounts/{account_id}/balance."
+    assert identifiers(text) == ["balancePath", "accountId"]

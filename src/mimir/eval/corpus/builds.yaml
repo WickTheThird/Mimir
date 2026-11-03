@@ -80,8 +80,8 @@ cases:
     projects: [accounts, shop]
     request: >-
       Add an account balance across accounts and shop. In accounts, add balance(db, account_id)
-      to accounts/payments.py: the sum of amount_minor over the account's payments whose status
-      is "settled", read with db.fetch_all. Add the route "GET /v1/accounts/{account_id}/balance"
+      to accounts/payments.py: read the account's payments whose status is "settled" with
+      db.fetch_all, passing "settled" as a query parameter, and add up their amount_minor in Python. Add the route "GET /v1/accounts/{account_id}/balance"
       to ROUTES in accounts/routes.py, mapped to a new account_balance(db, account_id) handler.
       In shop, add src/api.ts exporting balancePath(accountId: number) that returns the path
       /v1/accounts/{account_id}/balance for that account.
