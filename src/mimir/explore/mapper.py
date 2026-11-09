@@ -440,9 +440,7 @@ def build_map(
             if str(PurePosixPath(f).parent) == result.core and language_of(f) and not is_test(f)
         ]
         if len(siblings) > broad:
-            core_files = frozenset(
-                [p for p in code if str(PurePosixPath(p).parent) == result.core][:2]
-            )
+            core_files = frozenset(code[:2])
     result.core_files = sorted(core_files)
     texts = {p: show(ref, p) or "" for p in code[:12]}
     defined: dict[str, list[tuple[str, str]]] = defaultdict(list)

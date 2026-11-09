@@ -26,7 +26,6 @@ from mimir.llm.base import GenerationOptions, LLMMessage, ModelError
 EXPLORERS = 3
 ROUNDS = 2
 MAX_REPOS = 2
-EXPLORE_ORDER = ("core", "entry", "http", "worker", "client", "storage", "other", "config", "docs")
 TRUSTED = ("code", "command", "cluster", "web")
 
 OVERVIEW_SYSTEM = """You explain how something works to an engineer, in at most six sentences.
@@ -167,10 +166,7 @@ def _picks(maps: list[Map], taken: set[tuple[str, str]], count: int) -> list[tup
     queues = [
         [
             (m, a)
-            for a in sorted(
-                m.areas,
-                key=lambda a: EXPLORE_ORDER.index(a.role) if a.role in EXPLORE_ORDER else 99,
-            )
+            for a in sorted(m.areas, key=lambda a: (a.role != "core", -a.score))
             if (m.repo, a.folder) not in taken and a.role not in ("docs", "config")
         ]
         for m in maps

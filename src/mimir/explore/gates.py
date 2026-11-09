@@ -31,7 +31,6 @@ ABOUT_CODE = re.compile(
     r"explain|walk me through|trace|show me)\b",
     re.I,
 )
-FLOW_ROLES = ("core", "entry", "http", "worker")
 CHOICES = {
     "cluster": Choice(
         "cluster",
@@ -162,7 +161,7 @@ async def enough(
         return Gate("enough", False, "rule", "every area has been read")
     if len(facts) < 3:
         return Gate("enough", True, "rule", f"only {len(facts)} facts rest on the code")
-    on_path = [f for f, role, connected in unread if connected and role in FLOW_ROLES]
+    on_path = [f for f, _, connected in unread if connected]
     if on_path:
         return Gate("enough", True, "rule", f"the flow passes through unread {', '.join(on_path)}")
     context = (
