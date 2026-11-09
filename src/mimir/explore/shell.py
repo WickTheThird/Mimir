@@ -216,6 +216,30 @@ VARIABLE = re.compile(r"\$(\w+)|\$\{(\w+)\}")
 GLOB = re.compile(r"[*?\[]")
 
 
+XARGS_VALUES = frozenset(
+    {
+        "-I",
+        "-i",
+        "-n",
+        "-P",
+        "-L",
+        "-l",
+        "-d",
+        "-E",
+        "-e",
+        "-s",
+        "-a",
+        "--max-args",
+        "--max-procs",
+        "--delimiter",
+        "--arg-file",
+        "--replace",
+        "--max-lines",
+    }
+)
+ENV_VALUES = frozenset({"-u", "--unset", "-C", "--chdir", "-S", "--split-string"})
+
+
 class Refused(ValueError):
     """A command line that is not run, and why."""
 
@@ -456,10 +480,11 @@ def check(
     )
     if any(flag in stage for flag in following):
         raise Refused(f"{binary} would follow forever; read a fixed amount instead")
-    if binary == "xargs":
-        inner = [a for a in stage[1:] if not a.startswith("-")]
-        if inner:
-            check(inner, cwd, roots, tools)
+    if binary in ("xargs", "env"):
+        parts = wrapped(stage)
+        if len(parts) > 1:
+            for part in parts[1:]:
+                check(part, cwd, roots, tools)
     risk, reasons = classify_argv(stage)
     if risk.rank > RiskClass.R1.rank:
         raise Refused(f"not read-only: {'; '.join(reasons)}")
@@ -535,6 +560,40 @@ def environment() -> dict[str, str]:
     return env
 
 
+def vet(
+    line: str,
+    cwd: Path,
+    roots: list[Path] | None = None,
+    tools: frozenset[str] = READ_TOOLS,
+    env: dict[str, str] | None = None,
+) -> Line:
+    """Parse a line and check every stage; raises Refused before anything runs."""
+    resolved = [r.resolve() for r in (roots or [cwd])]
+    parsed = parse(line, cwd, env if env is not None else environment())
+    for stage in parsed.stages:
+        check(stage, cwd, resolved, tools)
+    return parsed
+
+
+def wrapped(stage: list[str]) -> list[list[str]]:
+    """A stage and the command it runs, when it is xargs or env, each to be checked on its own."""
+    binary = stage[0].rsplit("/", 1)[-1]
+    if binary not in ("xargs", "env"):
+        return [stage]
+    values = XARGS_VALUES if binary == "xargs" else ENV_VALUES
+    index = 1
+    while index < len(stage):
+        argument = stage[index]
+        if argument in values:
+            index += 2
+        elif argument.startswith("-") or (binary == "env" and "=" in argument):
+            index += 1
+        else:
+            break
+    inner = stage[index:]
+    return [stage[:index], *wrapped(inner)] if inner else [stage]
+
+
 def run(
     line: str,
     cwd: Path,
@@ -546,11 +605,8 @@ def run(
     numbered: bool = False,
 ) -> Ran:
     """Check every stage, then run the pipeline as a chain of processes, never through a shell."""
-    roots = [r.resolve() for r in (roots or [cwd])]
     env = environment()
-    parsed = parse(line, cwd, env)
-    for stage in parsed.stages:
-        check(stage, cwd, roots, tools)
+    parsed = vet(line, cwd, roots, tools, env)
     first = 0
     if numbered:
         for stage in parsed.stages:
@@ -607,4 +663,15 @@ def run(
     )
 
 
-__all__ = ["READ_TOOLS", "Line", "Ran", "Refused", "check", "parse", "run", "tokenize"]
+__all__ = [
+    "READ_TOOLS",
+    "Line",
+    "Ran",
+    "Refused",
+    "check",
+    "parse",
+    "run",
+    "tokenize",
+    "vet",
+    "wrapped",
+]

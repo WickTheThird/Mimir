@@ -9,11 +9,11 @@ import pytest
 
 from mimir.api.assistant import respond
 from mimir.explore import gates
-from mimir.explore.agent import clean_path, ground
+from mimir.explore.agent import clean_path, ground, names_in
 from mimir.explore.manual import unknown_flags
 from mimir.explore.mapper import build_map, concept_words
 from mimir.explore.run import explore
-from mimir.explore.shell import Ran, Refused, parse, paths_of, range_start, run, tokenize
+from mimir.explore.shell import Ran, Refused, parse, paths_of, range_start, run, tokenize, wrapped
 from mimir.investigate.repos import describe
 from mimir.llm.base import ChatResponse, LLMMessage
 from mimir.safety.risk import classify_argv
@@ -355,3 +355,33 @@ async def test_how_something_works_through_v1_is_answered_by_the_explorers(setti
     assert parts[0].text == "Understood as: how a feature flows end to end"
     assert any(p.text.startswith("Mapped ") for p in parts if p.kind == "progress")
     assert "cmd/app/main.go:6@" in parts[-1].text
+
+
+def test_a_command_run_by_xargs_or_env_is_checked_on_its_own():
+    assert wrapped(["xargs", "-n", "1", "grep", "-l", "x"]) == [
+        ["xargs", "-n", "1"],
+        ["grep", "-l", "x"],
+    ]
+    assert wrapped(["env", "A=1", "grep", "x"]) == [["env", "A=1"], ["grep", "x"]]
+    assert wrapped(["grep", "x"]) == [["grep", "x"]]
+
+
+def test_quoted_literals_and_routes_are_names_a_fact_can_rest_on(repo):
+    assert names_in("calls '/api/clickhouse' via `API` and /v1/x/{id}") == [
+        "API",
+        "/api/clickhouse",
+        "/v1/x/{id}",
+    ]
+    fact = ground(
+        {
+            "statement": "the table is named 'widget_runs'",
+            "path": "migrations/001_widget.sql",
+            "line": 1,
+        },
+        repo,
+        "app",
+        "abc",
+        [],
+        "storage",
+    )
+    assert fact.kind == "code"

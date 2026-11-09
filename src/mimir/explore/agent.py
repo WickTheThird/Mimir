@@ -11,8 +11,8 @@ from pathlib import Path
 from typing import Any
 
 from mimir.explore import manual
-from mimir.explore.shell import READ_TOOLS, Ran, Refused, parse, run
-from mimir.investigate.run import CODE_TOKEN, grounded
+from mimir.explore.shell import READ_TOOLS, Ran, Refused, parse, run, vet, wrapped
+from mimir.investigate.run import CODE_TOKEN
 from mimir.llm.base import GenerationOptions, LLMMessage, ModelError
 
 STEPS = 6
@@ -135,7 +135,7 @@ def _schema(final: bool) -> dict[str, Any]:
 def flag_problem(line: str, cwd: Path, cache: Path | None) -> str:
     """A flag the installed command does not have, with what its documentation says instead."""
     try:
-        stages = parse(line, cwd).stages
+        stages = [part for stage in parse(line, cwd).stages for part in wrapped(stage)]
     except Refused:
         return ""
     for stage in stages:
@@ -170,6 +170,21 @@ OUTPUT_LINE = re.compile(
 )
 
 
+LITERAL = re.compile(r"'([^'\s]{3,})'|\"([^\"\s]{3,})\"|(?<![\w`])(/[\w{}:.-]+(?:/[\w{}:.-]*)+)")
+
+
+def names_in(statement: str) -> list[str]:
+    """What a fact names in code: backticked or code-shaped identifiers, quoted literals, paths."""
+    names = [(a or b).split("(")[0].split(".")[-1] for a, b in CODE_TOKEN.findall(statement)]
+    names += [a or b or c for a, b, c in LITERAL.findall(statement)]
+    return [n for n in dict.fromkeys(names) if len(n) >= 3]
+
+
+def shows(names: list[str], lines: list[str], line: int) -> bool:
+    window = "\n".join(lines[max(0, line - 3) : line + 2])
+    return any(name in window for name in names)
+
+
 def _at(
     root: Path, path: str, line: int, statement: str, spread: int = 5
 ) -> tuple[int, str] | None:
@@ -177,9 +192,9 @@ def _at(
     if not target or not target.is_file() or root.resolve() not in target.parents:
         return None
     lines = target.read_text(encoding="utf-8", errors="replace").splitlines()
-    names = [(a or b).split("(")[0].split(".")[-1] for a, b in CODE_TOKEN.findall(statement)]
+    names = names_in(statement)
     for near in [line, *(n for o in range(1, spread + 1) for n in (line - o, line + o))]:
-        if 1 <= near <= len(lines) and grounded(statement, lines, near, 1):
+        if 1 <= near <= len(lines) and shows(names, lines, near):
             exact = [
                 n
                 for n in sorted(range(near - 2, near + 3), key=lambda n: abs(n - near))
@@ -207,8 +222,7 @@ def ground(
     found = _at(root, path, line, statement)
     if found:
         return Fact(statement, "code", repo, sha, path, found[0], found[1], area)
-    tokens = [a or b for a, b in CODE_TOKEN.findall(statement)]
-    names = [t.split("(")[0].split(".")[-1] for t in tokens]
+    names = names_in(statement)
     for ran in outputs:
         if not names or not any(n in ran.output for n in names):
             continue
@@ -304,6 +318,12 @@ async def explore_area(
             )
             continue
         seen.add(line)
+        try:
+            await asyncio.to_thread(vet, line, root, roots or [root], tools)
+        except Refused as exc:
+            result.commands.append(Command(line, 2, 0.0, str(exc)))
+            messages.append(LLMMessage.user(f"$ {line}\nRefused: {exc}"))
+            continue
         problem = flag_problem(line, root, cache)
         if problem:
             result.commands.append(Command(line, 2, 0.0, problem.split(".")[0]))
