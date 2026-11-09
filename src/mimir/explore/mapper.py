@@ -7,6 +7,7 @@ from collections import Counter, defaultdict
 from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
+from itertools import pairwise
 from pathlib import PurePosixPath
 from typing import Any
 
@@ -281,6 +282,7 @@ class Map:
     sha: str
     words: list[str]
     core: str = ""
+    core_files: list[str] = field(default_factory=list)
     areas: list[Area] = field(default_factory=list)
     tests: list[str] = field(default_factory=list)
     hosts: list[str] = field(default_factory=list)
@@ -332,15 +334,28 @@ def concept_words(question: str, repo_names: Sequence[str] = (), limit: int = 3)
     return words[:limit]
 
 
-def role_of(path: str, core: str) -> str:
+def role_of(path: str, core: str, core_files: frozenset[str] = frozenset()) -> str:
     if is_test(path):
         return "test"
-    if core and (path.startswith(core + "/") or str(PurePosixPath(path).parent) == core):
+    if core_files:
+        if path in core_files:
+            return "core"
+    elif core and (path.startswith(core + "/") or str(PurePosixPath(path).parent) == core):
         return "core"
+    tail = "/" + "/".join(path.split("/")[-2:])
     for role, pattern in ROLES:
-        if pattern.search(path):
+        if pattern.search(path if role == "entry" else tail):
             return role
     return "other"
+
+
+def stem(word: str) -> str:
+    lowered = word.lower()
+    if len(lowered) > 4 and lowered.endswith("ies"):
+        return word[:-3] + "y"
+    if len(lowered) > 4 and lowered.endswith("s") and not lowered.endswith("ss"):
+        return word[:-1]
+    return word
 
 
 def _path_score(path: str, word: str) -> int:
@@ -361,11 +376,14 @@ def _base(name: str) -> str:
     return name.rsplit(".", 1)[-1]
 
 
-def build_map(repo: Repo, words: list[str], *, files_limit: int = 24, names_limit: int = 30) -> Map:
+def build_map(
+    repo: Repo, words: list[str], *, files_limit: int = 24, names_limit: int = 30, broad: int = 8
+) -> Map:
     ref = repo.ref
     result = Map(repo.name, ref.sha, words)
     if not words:
         return result
+    stems = [stem(w) for w in words]
     files = [f for f in ls_files(ref) if not SKIP.search(f)]
     if repo.subpath:
         files = [f for f in files if f.startswith(repo.subpath.rstrip("/") + "/")]
@@ -373,18 +391,28 @@ def build_map(repo: Repo, words: list[str], *, files_limit: int = 24, names_limi
     result.manifests = [f for f in files if MANIFESTS.search(f)][:10]
     scores: Counter[str] = Counter()
     hits: dict[str, list[Hit]] = defaultdict(list)
-    for word in words:
-        for path in files:
-            scores[path] += _path_score(path, word)
+
+    def count(pattern: str, fixed: bool, weight: int, cap: int) -> None:
         counted: Counter[str] = Counter()
-        for path, line, text in grep(ref, word, fixed=True, ignore_case=True, limit=4000):
+        for path, line, text in grep(ref, pattern, fixed=fixed, ignore_case=True, limit=4000):
             if path not in allowed:
                 continue
             counted[path] += 1
-            if len(hits[path]) < 3:
+            if len(hits[path]) < 3 and all(h.line != line for h in hits[path]):
                 hits[path].append(Hit(path, line, text))
-        for path, count in counted.items():
-            scores[path] += min(count, 30)
+        for path, n in counted.items():
+            scores[path] += min(n * weight, cap)
+
+    for word in stems:
+        for path in files:
+            scores[path] += _path_score(path, word)
+        count(word, True, 1, 30)
+    for first, second in pairwise(stems):
+        joined = f"{re.escape(first)}[_ -]?{re.escape(second)}"
+        count(joined, False, 3, 45)
+        for path in files:
+            if re.search(joined, path, re.I):
+                scores[path] += 12
     ranked = [p for p, s in scores.most_common() if s > 0]
     result.tests = [p for p in ranked if is_test(p)][:8]
     main = [p for p in ranked if not is_test(p)][:files_limit]
@@ -393,72 +421,111 @@ def build_map(repo: Repo, words: list[str], *, files_limit: int = 24, names_limi
     for path in code:
         folders[str(PurePosixPath(path).parent)] += scores[path]
     named = sorted(
-        (f for f in folders if any(PurePosixPath(f).name.lower() == w.lower() for w in words)),
+        (
+            f
+            for f in folders
+            if any(
+                PurePosixPath(f).name.lower() in (w.lower(), s.lower())
+                for w, s in zip(words, stems, strict=True)
+            )
+        ),
         key=lambda f: (f.count("/"), -folders[f]),
     )
     result.core = named[0] if named else (folders.most_common(1)[0][0] if folders else "")
+    core_files: frozenset[str] = frozenset()
+    if result.core and not named:
+        siblings = [
+            f
+            for f in files
+            if str(PurePosixPath(f).parent) == result.core and language_of(f) and not is_test(f)
+        ]
+        if len(siblings) > broad:
+            core_files = frozenset(
+                [p for p in code if str(PurePosixPath(p).parent) == result.core][:2]
+            )
+    result.core_files = sorted(core_files)
     texts = {p: show(ref, p) or "" for p in code[:12]}
-    names: dict[str, list[str]] = defaultdict(list)
+    defined: dict[str, list[tuple[str, str]]] = defaultdict(list)
     for path, text in texts.items():
         language = language_of(path)
         if not text or not language:
             continue
         for definition in definitions(text, language):
             if definition.kind in ("function", "type"):
-                names[path].append(definition.name)
+                defined[path].append((definition.name, definition.kind))
         for host in HOST.findall(text):
             if not LOCAL_HOSTS.match(host) and host not in result.hosts:
                 result.hosts.append(host)
     result.hosts = result.hosts[:6]
-    core_names = [
-        n
-        for p, defined in names.items()
-        if role_of(p, result.core) == "core"
-        for n in defined
-        if len(_base(n)) >= 5 and _base(n) not in GENERIC
-    ]
-    core_names = list(dict.fromkeys(core_names))[:names_limit]
+    names = {p: [n for n, _ in d] for p, d in defined.items()}
 
+    def wanted(name: str) -> bool:
+        return len(_base(name)) >= 5 and _base(name) not in GENERIC
+
+    def leading(path: str) -> list[str]:
+        concept = [n for n, _ in defined[path] if any(s.lower() in n.lower() for s in stems)]
+        types = [n for n, k in defined[path] if k == "type"]
+        public = [n for n, _ in defined[path] if not _base(n).startswith("_")]
+        return list(dict.fromkeys(n for n in [*concept, *types, *public] if wanted(n)))[:8]
+
+    kinds = {n: k for d in defined.values() for n, k in d}
+    sources: dict[str, str] = {}
+    for path in defined:
+        if role_of(path, result.core, core_files) == "core":
+            for name in names[path]:
+                if wanted(name):
+                    sources.setdefault(name, path)
+    sources = dict(list(sources.items())[:names_limit])
+    for path in code[:6]:
+        for name in leading(path):
+            sources.setdefault(name, path)
     package = PurePosixPath(result.core).name.lower()
 
-    def callers(name: str) -> list[Hit]:
+    def callers(item: tuple[str, str]) -> list[Hit]:
+        name, home = item
         base = _base(name)
         plain = bool(re.fullmatch(r"[A-Z]?[a-z]+", base))
+        prefix = kinds.get(name) == "type" and len(base) >= 10
         found = []
-        for path, line, text in grep(ref, base, fixed=True, word=True, limit=200):
+        for path, line, text in grep(ref, base, fixed=True, word=not prefix, limit=200):
             lowered = text.lower()
-            if plain and package not in lowered and not any(w.lower() in lowered for w in words):
+            if plain and package not in lowered and not any(s.lower() in lowered for s in stems):
                 continue
-            if path in allowed and role_of(path, result.core) not in ("core", "test"):
-                found.append(Hit(path, line, text))
+            if path == home or path not in allowed:
+                continue
+            if role_of(path, result.core, core_files) in ("core", "test"):
+                continue
+            found.append(Hit(path, line, text))
         return found
 
     calls: dict[str, list[Hit]] = defaultdict(list)
     with ThreadPoolExecutor(max_workers=8) as pool:
-        for found in pool.map(callers, core_names):
+        for found in pool.map(callers, list(sources.items())):
             for hit in found:
                 if len(calls[hit.path]) < 3 and all(h.line != hit.line for h in calls[hit.path]):
                     calls[hit.path].append(hit)
     grouped: dict[str, Area] = {}
     for path in [*main, *calls]:
+        role = role_of(path, result.core, core_files)
         folder = str(PurePosixPath(path).parent)
-        role = role_of(path, result.core)
-        area = grouped.setdefault(folder, Area(folder, role))
+        key = "+".join(sorted(core_files)) if role == "core" and core_files else folder
+        area = grouped.setdefault(key, Area(key, role))
         if path not in area.files:
             area.files.append(path)
             area.score += scores[path] + 3 * len(calls.get(path, []))
             area.hits.extend(hits.get(path, [])[:2])
             area.calls_in.extend(calls.get(path, []))
             area.names.extend(n for n in names.get(path, []) if n not in area.names)
-    if result.core in grouped:
-        core_area = grouped[result.core]
+    core_key = "+".join(sorted(core_files)) if core_files else result.core
+    if core_key in grouped:
+        core_area = grouped[core_key]
         core_area.calls_in = [
             h for a in grouped.values() if a is not core_area for h in a.calls_in
         ][:12]
+    relevant = sorted(grouped.values(), key=lambda a: -a.score)[:8]
     result.areas = sorted(
-        grouped.values(),
-        key=lambda a: (ORDER.index(a.role) if a.role in ORDER else len(ORDER), -a.score),
-    )[:8]
+        relevant, key=lambda a: (ORDER.index(a.role) if a.role in ORDER else len(ORDER), -a.score)
+    )
     return result
 
 
