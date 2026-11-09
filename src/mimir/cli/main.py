@@ -430,7 +430,8 @@ def bench_map(
             mark = "pass" if row["passed"] else "FAIL"
             console.print(Text(
                 f"{mark} {row['id']} {row['seconds']}s reached {row['reached']}/{row['expected']} "
-                f"mapped {row['mapped']}/{row['expected']} "
+                f"mapped {row['mapped']}/{row['expected']} by map {row['by_map']} "
+                f"by explorers {row['by_explorers']} "
                 f"facts {row['code_facts']}/{row['facts']} unverified {row['unverified']} "
                 f"commands {row['commands']} refused {row['refused']}"
                 + (f" missing: {'; '.join(row['missing'])}" if row["missing"] else "")

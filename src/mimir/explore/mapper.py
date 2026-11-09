@@ -238,6 +238,9 @@ class Hit:
     path: str
     line: int
     text: str
+    name: str = ""
+    caller: str = ""
+    kind: str = ""
 
     def render(self) -> str:
         return f"{self.path}:{self.line}: {self.text[:160]}"
@@ -284,6 +287,7 @@ class Map:
     core: str = ""
     core_files: list[str] = field(default_factory=list)
     areas: list[Area] = field(default_factory=list)
+    defines: list[Hit] = field(default_factory=list)
     tests: list[str] = field(default_factory=list)
     hosts: list[str] = field(default_factory=list)
     manifests: list[str] = field(default_factory=list)
@@ -448,9 +452,22 @@ def build_map(
         language = language_of(path)
         if not text or not language:
             continue
+        rows = text.splitlines()
         for definition in definitions(text, language):
             if definition.kind in ("function", "type"):
                 defined[path].append((definition.name, definition.kind))
+                if role_of(
+                    path, result.core, core_files
+                ) == "core" and 1 <= definition.start <= len(rows):
+                    result.defines.append(
+                        Hit(
+                            path,
+                            definition.start,
+                            rows[definition.start - 1].strip()[:200],
+                            definition.name,
+                            kind=definition.kind,
+                        )
+                    )
         for host in HOST.findall(text):
             if not LOCAL_HOSTS.match(host) and host not in result.hosts:
                 result.hosts.append(host)
@@ -462,9 +479,10 @@ def build_map(
 
     def leading(path: str) -> list[str]:
         concept = [n for n, _ in defined[path] if any(s.lower() in n.lower() for s in stems)]
-        types = [n for n, k in defined[path] if k == "type"]
-        public = [n for n, _ in defined[path] if not _base(n).startswith("_")]
-        return list(dict.fromkeys(n for n in [*concept, *types, *public] if wanted(n)))[:8]
+        if concept:
+            return [n for n in dict.fromkeys(concept) if wanted(n)][:8]
+        public = [n for n, k in defined[path] if not _base(n).startswith("_")]
+        return [n for n in dict.fromkeys(public) if wanted(n)][:3]
 
     kinds = {n: k for d in defined.values() for n, k in d}
     sources: dict[str, str] = {}
@@ -491,9 +509,11 @@ def build_map(
                 continue
             if path == home or path not in allowed:
                 continue
+            if prefix and not re.search(rf"(?<![\w]){re.escape(base)}", text):
+                continue
             if role_of(path, result.core, core_files) in ("core", "test"):
                 continue
-            found.append(Hit(path, line, text))
+            found.append(Hit(path, line, text, base))
         return found
 
     calls: dict[str, list[Hit]] = defaultdict(list)
@@ -502,6 +522,14 @@ def build_map(
             for hit in found:
                 if len(calls[hit.path]) < 3 and all(h.line != hit.line for h in calls[hit.path]):
                     calls[hit.path].append(hit)
+    for path, found in calls.items():
+        text = show(ref, path) or ""
+        language = language_of(path)
+        spans = definitions(text, language) if text and language else []
+        for hit in found:
+            around = [d for d in spans if d.start <= hit.line <= d.end and d.kind == "function"]
+            if around:
+                hit.caller = min(around, key=lambda d: d.end - d.start).name
     grouped: dict[str, Area] = {}
     for path in [*main, *calls]:
         role = role_of(path, result.core, core_files)

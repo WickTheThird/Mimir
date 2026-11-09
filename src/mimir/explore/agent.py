@@ -51,6 +51,7 @@ class Fact:
     line: int
     text: str = ""
     area: str = ""
+    origin: str = "explorer"
 
     def cite(self) -> str:
         if self.kind in ("command", "cluster"):
@@ -69,6 +70,7 @@ class Fact:
             "line": self.line,
             "text": self.text,
             "area": self.area,
+            "origin": self.origin,
         }
 
 

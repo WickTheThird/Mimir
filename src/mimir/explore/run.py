@@ -102,7 +102,13 @@ class Exploration:
             if found.hosts:
                 lines.append(f"- talks to: {', '.join(found.hosts)}")
             parts.append(f"**Map of {found.repo}**\n" + "\n".join(lines))
-        code = [f for f in self.facts if f.kind in ("code", "command")]
+        joins = [f for f in self.facts if f.origin == "map"]
+        if joins:
+            parts.append(
+                "**Where it connects** (found by code)\n"
+                + "\n".join(f"- {f.statement} ({f.cite()})" for f in joins)
+            )
+        code = [f for f in self.facts if f.kind in ("code", "command") and f.origin != "map"]
         if code:
 
             def rank(f: Fact) -> int:
@@ -160,6 +166,57 @@ def _repos_in_scope(question: str, known: dict[str, Path], words: list[str]) -> 
     specs = [CheckSpec("repo", n) for n in known if n.lower() in question.lower()]
     specs += [CheckSpec("literal", w) for w in words]
     return scope(question, known, specs)[:MAX_REPOS]
+
+
+def map_facts(found: Map, per_file: int = 6, limit: int = 40) -> SubRun:
+    """What the map establishes by code alone: what the core defines and who calls into it."""
+    sub = SubRun(f"{found.repo}:map")
+    shown: dict[str, int] = {}
+    for hit in found.defines:
+        if hit.kind == "type" or not hit.name.split(".")[-1].startswith("_"):
+            if shown.get(hit.path, 0) >= per_file:
+                continue
+            shown[hit.path] = shown.get(hit.path, 0) + 1
+            sub.facts.append(
+                Fact(
+                    f"`{Path(hit.path).name}` defines the {hit.kind} `{hit.name}`",
+                    "code",
+                    found.repo,
+                    found.sha,
+                    hit.path,
+                    hit.line,
+                    hit.text,
+                    found.core,
+                    "map",
+                )
+            )
+    seen: set[tuple[str, int]] = set()
+    said: set[tuple[str, str, str]] = set()
+    for area in found.areas:
+        if area.role == "core":
+            continue
+        for hit in area.calls_in:
+            key = (hit.path, hit.caller, hit.name)
+            if (hit.path, hit.line) in seen or not hit.name or key in said:
+                continue
+            seen.add((hit.path, hit.line))
+            said.add(key)
+            who = f"`{hit.caller}` in `{hit.path}`" if hit.caller else f"`{hit.path}`"
+            sub.facts.append(
+                Fact(
+                    f"{who} uses `{hit.name}`",
+                    "code",
+                    found.repo,
+                    found.sha,
+                    hit.path,
+                    hit.line,
+                    hit.text,
+                    area.folder,
+                    "map",
+                )
+            )
+    sub.facts = sub.facts[:limit]
+    return sub
 
 
 def _picks(maps: list[Map], taken: set[tuple[str, str]], count: int) -> list[tuple[Map, Area]]:
@@ -435,6 +492,7 @@ async def explore(
         )
         return result
 
+    result.runs.extend(map_facts(m) for m in result.maps)
     started = time.time()
     summary = " | ".join(m.summary() for m in result.maps)
     web_on = tools is not None and getattr(getattr(settings, "api", None), "facade_web", True)

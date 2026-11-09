@@ -56,6 +56,10 @@ def mapped(result: Exploration, item: dict[str, Any]) -> bool:
 
 def grade(case: Case, result: Exploration) -> dict[str, Any]:
     found = [any(reached(f, item) for f in result.facts) for item in case.expect]
+    by_map = [any(reached(f, i) for f in result.facts if f.origin == "map") for i in case.expect]
+    by_explorers = [
+        any(reached(f, i) for f in result.facts if f.origin != "map") for i in case.expect
+    ]
     facts = result.facts
     return {
         "reached": sum(found),
@@ -66,6 +70,8 @@ def grade(case: Case, result: Exploration) -> dict[str, Any]:
             if not ok
         ],
         "mapped": sum(mapped(result, item) for item in case.expect),
+        "by_map": sum(by_map),
+        "by_explorers": sum(by_explorers),
         "facts": len(facts),
         "code_facts": sum(f.kind == "code" for f in facts),
         "unverified": sum(f.kind == "model" for f in facts),

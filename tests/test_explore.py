@@ -321,13 +321,16 @@ async def test_an_exploration_maps_reads_in_parallel_and_cites(repo, tmp_path):
     )
     assert [r["name"] for r in result.repos] == ["app"]
     assert result.maps[0].core == "internal/widget"
-    assert len([r for r in result.runs if r.name.startswith("app:")]) == 2
-    code = [f for f in result.facts if f.kind == "code"]
+    assert len([r for r in result.runs if r.name.startswith("app:") and r.commands]) == 2
+    joins = {(f.statement, f.path, f.line) for f in result.facts if f.origin == "map"}
+    assert ("`main` in `cmd/app/main.go` uses `NewWidgetEngine`", "cmd/app/main.go", 6) in joins
+    assert any("defines the type `WidgetEngine`" in s for s, _, _ in joins)
+    code = [f for f in result.facts if f.kind == "code" and f.origin == "explorer"]
     assert code and all(f.path == "cmd/app/main.go" and f.line == 6 for f in code)
     assert any(f.kind == "model" for f in result.facts)
     assert all(c.code == 0 for c in result.commands if not c.refused)
     text = result.markdown()
-    assert "cmd/app/main.go:6@" in text and "Not verified" in text
+    assert "cmd/app/main.go:6@" in text and "Not verified" in text and "Where it connects" in text
     assert git(repo, "status", "--porcelain") == ""
 
 
