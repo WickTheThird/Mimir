@@ -263,9 +263,20 @@ async def test_gates_take_rules_first_then_the_decider():
         "why are the api pods restarting in prod", "", Decider({"web": "needed"})
     )
     assert decided["cluster"].how == "rule" and decided["cluster"].needed
-    assert decided["web"].how == "fake" and decided["web"].needed
-    plain = await gates.needs("how does billing work", "", None, cluster_available=False)
-    assert plain["cluster"].how == "unavailable" and plain["web"].how == "default"
+    assert decided["web"].how == "rule" and not decided["web"].needed
+    now = await gates.needs("is the sync job currently failing", "", None)
+    assert now["cluster"].needed and now["cluster"].how == "rule"
+    code = await gates.needs("how does billing work", "", None, cluster_available=False)
+    assert code["cluster"].how == "unavailable"
+    assert code["web"].how == "rule" and not code["web"].needed
+    docs = await gates.needs("which kubectl verbs does Kubernetes document as read-only", "", None)
+    assert docs["web"].needed and docs["cluster"].how == "default"
+    vendor = await gates.needs(
+        "what are Slack's rate limits for posting",
+        "",
+        Decider({"web": "needed", "cluster": "not_needed"}),
+    )
+    assert vendor["web"].how == "fake" and vendor["web"].needed and not vendor["cluster"].needed
     more = await gates.enough("q", ["a", "b", "c"], [("internal/fsm", "worker", True)], None)
     assert more.needed and more.how == "rule"
     done = await gates.enough("q", ["a", "b", "c"], [], None)

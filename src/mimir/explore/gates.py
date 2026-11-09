@@ -9,13 +9,26 @@ from typing import Any
 from mimir.decide import Choice, decide_async
 
 LIVE = re.compile(
-    r"\b(pods?|logs?|deployed|crash\w*|restart(s|ed|ing)?|namespaces?|kubectl|cluster|rollouts?|"
-    r"replicas?|oom\w*|right now|live|in prod(uction)?|on (prod|staging|dev)|running in)\b",
+    r"\b(pods?|logs?|deployed|crash\w*|restart(s|ed|ing)?|rollouts?|replicas?|oom\w*|"
+    r"in prod(uction)?|on (prod|staging|dev)|running in)\b",
+    re.I,
+)
+NOW = re.compile(
+    r"\b(currently|right now|at the moment|this (morning|afternoon|evening|week)|today|"
+    r"yesterday('s)?|tonight|last (night|hour|week|run|deploy)|in the last \w+( \w+)?|"
+    r"since (yesterday|monday|tuesday|wednesday|thursday|friday|saturday|sunday|\d)|"
+    r"(is|are) [\w.\s-]{0,60}\b(failing|down|erroring|returning errors|timing out|stuck|slow|"
+    r"healthy|up)\b|did [\w.\s-]{0,60}\brun\b)",
     re.I,
 )
 WEB = re.compile(
-    r"\b(docs?|documentation|official|upstream|vendor|changelog|release notes|latest version|"
-    r"spec(ification)?|rfc|according to|third[- ]party|what does \w+ say)\b",
+    r"\b(docs?|documentation|official|upstream|changelog|release notes|latest version|"
+    r"spec(ification)?|rfc|according to|third[- ]party)\b"
+    r"|\b(does|do) [A-Z][\w.-]*( [A-Z][\w.-]*)* (say|document|recommend|specify|require)\b",
+)
+ABOUT_CODE = re.compile(
+    r"^\s*(how|where|which (function|file|class|module|method)|what happens|why does|"
+    r"explain|walk me through|trace|show me)\b",
     re.I,
 )
 FLOW_ROLES = ("core", "entry", "http", "worker")
@@ -109,18 +122,24 @@ async def needs(
     """The cluster and web gates for one question and what the map found."""
     gates: dict[str, Gate] = {}
     ask: list[str] = []
-    live = LIVE.search(question)
+    live = LIVE.search(question) or NOW.search(question)
+    about_code = ABOUT_CODE.search(question)
+    web = WEB.search(question) or re.search(r"\b(docs?|documentation)\b", question, re.I)
     if not cluster_available:
         gates["cluster"] = Gate("cluster", False, "unavailable", "no kubectl context here")
     elif live:
         gates["cluster"] = Gate("cluster", True, "rule", f"the question says '{live.group(0)}'")
+    elif about_code:
+        gates["cluster"] = Gate("cluster", False, "rule", "it asks how the code works")
     else:
         ask.append("cluster")
-    web = WEB.search(question)
     if not web_available:
         gates["web"] = Gate("web", False, "unavailable", "web search is off")
     elif web:
         gates["web"] = Gate("web", True, "rule", f"the question says '{web.group(0)}'")
+    elif about_code or live:
+        reason = "it asks how the code works" if about_code else "it asks about the running service"
+        gates["web"] = Gate("web", False, "rule", reason)
     else:
         ask.append("web")
     if ask:

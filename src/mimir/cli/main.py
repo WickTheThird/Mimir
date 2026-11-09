@@ -23,6 +23,7 @@ from mimir.cli.approvals import attach_cli_approvals
 from mimir.config import get_settings, reset_settings_cache
 from mimir.eval import builds as build_bench
 from mimir.eval import investigations as investigation_bench
+from mimir.eval import maps as map_bench
 from mimir.eval import tasks as coding_tasks
 from mimir.explore.run import explore as explore_flow
 from mimir.explore.run import runner_tools
@@ -382,6 +383,76 @@ def map_command(
         console.print_json(json.dumps(result.as_dict(), default=str))
     else:
         console.print(Markdown(result.markdown()))
+
+
+@app.command("bench-map")
+def bench_map(
+    model: str = typer.Option("", "--model", help="Run explorers and decider on this model."),
+    gates_only: bool = typer.Option(False, "--gates-only", help="Only the gate pairs."),
+    case: list[str] = typer.Option([], "--case", help="Only these case ids."),
+    heldout: bool = typer.Option(False, "--heldout", help="The held-out gate pairs instead."),
+    out: Path | None = typer.Option(None, "--out", help="Write results as JSON here."),
+) -> None:
+    """Map questions over your own repositories, graded by the cited facts each must reach."""
+    settings = get_settings()
+    for profile in settings.models.profiles.values():
+        if model and profile.alias != "embed":
+            profile.model = model
+    runner = _build_runner(quiet=True)
+    names, cases, pairs = map_bench.load()
+    if heldout:
+        _, _, pairs = map_bench.load(map_bench.HELDOUT_GATES)
+        cases = []
+    everything = {r.name: r.root for r in get_repository_directory(settings).all()}
+    known = {n: everything[n] for n in names if n in everything}
+    used = model or settings.models.profiles[settings.models.routing.default].model
+    decider = decider_for(runner)
+    results: list[Any] = []
+    gate_results: list[Any] = []
+
+    async def go() -> None:
+        for item in pairs:
+            gate_results.append(await map_bench.run_gate(item, known, decider, settings))
+        for row in gate_results:
+            mark = "ok " if row["cluster_ok"] and row["web_ok"] else "BAD"
+            line = f"{mark} {row['pair']}: {row['question'][:70]} | {row['cluster']} | {row['web']}"
+            console.print(Text(line))
+        if gates_only:
+            return
+        for item in cases:
+            if case and item.id not in case:
+                continue
+            row = await map_bench.run_case(
+                item, known, router=runner.router, home=settings.home, decider=decider,
+                settings=settings, tools=runner_tools(runner),
+            )
+            results.append(row)
+            mark = "pass" if row["passed"] else "FAIL"
+            console.print(Text(
+                f"{mark} {row['id']} {row['seconds']}s reached {row['reached']}/{row['expected']} "
+                f"mapped {row['mapped']}/{row['expected']} "
+                f"facts {row['code_facts']}/{row['facts']} unverified {row['unverified']} "
+                f"commands {row['commands']} refused {row['refused']}"
+                + (f" missing: {'; '.join(row['missing'])}" if row["missing"] else "")
+            ))
+            if out:
+                out.write_text(map_bench.to_json(results, gate_results, used), encoding="utf-8")
+
+    _run(go())
+    summary = map_bench.gate_summary(gate_results)
+    console.print(
+        f"gates on {used}: cluster {summary['cluster']}, web {summary['web']}, "
+        f"pairs fully right {summary['pairs']}"
+    )
+    if results:
+        reached = sum(r["reached"] for r in results)
+        expected = sum(r["expected"] for r in results)
+        console.print(
+            f"{sum(r['passed'] for r in results)}/{len(results)} cases reached every fact, "
+            f"{reached}/{expected} facts"
+        )
+    if out:
+        out.write_text(map_bench.to_json(results, gate_results, used), encoding="utf-8")
 
 
 @app.command("bench-dig")

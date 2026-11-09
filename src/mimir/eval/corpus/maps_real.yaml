@@ -1,0 +1,76 @@
+real: true
+repos: [messaging-whatsapp, messaging-ait-detection, messaging-backoffice, messaging-ai-agents, mimir]
+cases:
+  - id: wa-coexistence
+    question: "how does the coexistence flow work in messaging-whatsapp"
+    expect:
+      - {paths: [internal/coexistence/sync.go], names: [SyncCoordinator, NewSyncCoordinator]}
+      - {paths: [cmd/messaging_whatsapp/main.go], names: [NewSyncCoordinator, NewDeadlineMonitor]}
+      - {paths: [internal/http/server.go, internal/http/crud_phones.go], names: [SendBlockReason, CoexistenceState]}
+      - {paths: [internal/facebook/client.go], names: [RequestSMBAppData]}
+
+  - id: wa-windows
+    question: "how are conversation windows tracked in messaging-whatsapp"
+    expect:
+      - {paths: [internal/inboundprocessor/processor.go], names: [ConversationWindowType24Hours, ConversationWindowType7Days]}
+      - {paths: [internal/db/storage.go], names: [GetConversationWindow]}
+      - {paths: [internal/http/server.go, internal/http/crud_phones.go], names: [getConversationWindowPrivate, getConversationWindowPublic, getConversationWindowCommon]}
+
+  - id: ait-scoring
+    question: "how is the AIT risk score computed and saved in messaging-ait-detection"
+    expect:
+      - {paths: [api/app/main.py], names: [run_processor_job, AsyncIOScheduler, add_job]}
+      - {paths: [api/app/processor/incremental_processor.py], names: [run_incremental, AggregateScorer, save_scores]}
+      - {paths: [api/app/detection/analytical/aggregate_scorer.py], names: [AggregateScorer, score]}
+      - {paths: [api/app/database/repositories/save_risk_score.py], names: [SaveRiskScore, save_scores]}
+
+  - id: ait-progress
+    question: "how does messaging-ait-detection keep track of what it already processed"
+    expect:
+      - {paths: [api/app/database/repositories/checkpoint_repository.py], names: [CheckpointRepository, get_last_processed_at, update_checkpoint]}
+      - {paths: [api/app/processor/incremental_processor.py], names: [update_checkpoint, _resolve_start_time, get_last_processed_at]}
+
+  - id: bo-clickhouse
+    question: "how does a clickhouse query from the messaging-backoffice frontend reach clickhouse"
+    expect:
+      - {paths: [backend/src/server.js], names: [createClickHouseRouter]}
+      - {paths: [backend/src/routes/clickhouse.js], names: [createClickHouseRouter, /query]}
+      - {paths: [frontend/src/services/trafficMonitorService.ts], names: [CLICKHOUSE_API]}
+
+  - id: agents-reviewer
+    question: "how does the safety reviewer decide whether a command may run in messaging-ai-agents"
+    expect:
+      - {paths: [messaging_agents/platform/safety_reviewer.py], names: [review_command, _quick_deny, _llm_review, _HARD_DENY_TOKENS]}
+      - {paths: [messaging_agents/platform/slack_actions.py, messaging_agents/platform/server/routes.py, messaging_agents/agents/ask/agent.py, messaging_agents/platform/plan_executor.py], names: [review_command, review_plan_command]}
+
+  - id: mimir-keys
+    question: "how are API keys checked and rate limited in mimir"
+    expect:
+      - {paths: [src/mimir/api/auth.py], names: [RateLimiter, check]}
+      - {paths: [src/mimir/api/auth.py], names: [authorise, compare_digest, key_digest]}
+
+gates:
+  - pair: sync
+    cases:
+      - {question: "how does the sync coordinator retry failed requests in messaging-whatsapp", cluster: false, web: false}
+      - {question: "is the sync coordinator in messaging-whatsapp currently failing to claim requests", cluster: true, web: false}
+  - pair: scheduler
+    cases:
+      - {question: "how does messaging-ait-detection schedule its processor job", cluster: false, web: false}
+      - {question: "did the messaging-ait-detection processor job run in the last hour", cluster: true, web: false}
+  - pair: backoffice
+    cases:
+      - {question: "how does the messaging-backoffice backend proxy clickhouse queries", cluster: false, web: false}
+      - {question: "what memory limit is the messaging-backoffice backend deployed with", cluster: true, web: false}
+  - pair: windows
+    cases:
+      - {question: "how does messaging-whatsapp store conversation windows", cluster: false, web: false}
+      - {question: "how long does Meta say a WhatsApp customer service window lasts, and does messaging-whatsapp match it", cluster: false, web: true}
+  - pair: ratelimit
+    cases:
+      - {question: "how does mimir rate limit API keys", cluster: false, web: false}
+      - {question: "what rate limits does the DuckDuckGo search API impose on mimir's web search", cluster: false, web: true}
+  - pair: reviewer
+    cases:
+      - {question: "how does the safety reviewer in messaging-ai-agents cache its verdicts", cluster: false, web: false}
+      - {question: "which kubectl verbs does Kubernetes document as read-only, and does the messaging-ai-agents reviewer agree", cluster: false, web: true}
