@@ -1,0 +1,26 @@
+repos: [messaging-whatsapp, messaging-ait-detection, messaging-backoffice, messaging-ai-agents, mimir]
+gates:
+  - pair: site
+    cases:
+      - {question: "where does messaging-backoffice decide which clickhouse site to query", cluster: false, web: false}
+      - {question: "are requests to the messaging-backoffice clickhouse proxy timing out this morning", cluster: true, web: false}
+  - pair: flagged
+    cases:
+      - {question: "what happens when the messaging-ait-detection scorer sees a high risk entity", cluster: false, web: false}
+      - {question: "which entities did messaging-ait-detection flag in yesterday's run", cluster: true, web: false}
+  - pair: bizapp
+    cases:
+      - {question: "why does messaging-whatsapp reject phone numbers that are on the business app", cluster: false, web: false}
+      - {question: "what does the WhatsApp Cloud API documentation say about registering a number that is on the business app", cluster: false, web: true}
+  - pair: model
+    cases:
+      - {question: "explain how mimir picks the model for a request", cluster: false, web: false}
+      - {question: "how many restarts has the mimir api had since Monday", cluster: true, web: false}
+  - pair: slack
+    cases:
+      - {question: "which function in messaging-ai-agents sends the slack approval message", cluster: false, web: false}
+      - {question: "what are Slack's rate limits for chat.postMessage that messaging-ai-agents should respect", cluster: false, web: true}
+  - pair: graph
+    cases:
+      - {question: "how does messaging-whatsapp retry calls to graph.facebook.com", cluster: false, web: false}
+      - {question: "is graph.facebook.com returning errors to messaging-whatsapp right now", cluster: true, web: false}
