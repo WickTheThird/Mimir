@@ -79,6 +79,7 @@ Longer documentation lives in [docs/](docs/):
 - [docs/operator.md](docs/operator.md): the startup sweep, the operator profile, installed skills
 - [docs/investigation.md](docs/investigation.md): checking a request against the code, claims and their sources
 - [docs/build.md](docs/build.md): building a feature across repositories, one worker per repository
+- [docs/map.md](docs/map.md): mapping how something works, explorer sub-agents running read-only commands
 - [docs/ADR-003.md](docs/ADR-003.md)
 
 ## Safety posture
