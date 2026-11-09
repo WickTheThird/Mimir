@@ -170,6 +170,21 @@ READ_ONLY_BINARIES = {
 # git subcommands that write.
 GIT_WRITE_SUBCOMMANDS = {
     "push",
+    "pull",
+    "restore",
+    "worktree",
+    "init",
+    "notes",
+    "update-ref",
+    "remote",
+    "submodule",
+    "add",
+    "bisect",
+    "replace",
+    "prune",
+    "fast-import",
+    "update-index",
+    "symbolic-ref",
     "commit",
     "merge",
     "rebase",
@@ -403,8 +418,22 @@ def classify_git(argv: list[str]) -> tuple[RiskClass, list[str]]:
             return RiskClass.R1, ["git branch listing"]
         if sub == "stash" and len(positional) > 1 and _norm(positional[1]) in {"list", "show"}:
             return RiskClass.R1, ["git stash read"]
+        if sub == "worktree" and len(positional) > 1 and _norm(positional[1]) == "list":
+            return RiskClass.R1, ["git worktree listing"]
+        if sub == "remote" and (
+            len(positional) == 1 or _norm(positional[1]) in {"show", "get-url"}
+        ):
+            return RiskClass.R1, ["git remote read"]
+        if sub == "notes" and len(positional) > 1 and _norm(positional[1]) in {"list", "show"}:
+            return RiskClass.R1, ["git notes read"]
+        if sub == "symbolic-ref" and len(positional) == 2:
+            return RiskClass.R1, ["git symbolic-ref read"]
         risk = RiskClass.R4 if sub in {"push", "reset", "clean", "filter-branch"} else RiskClass.R3
         return risk, [f"git {sub} modifies repository state"]
+    if _has_flag(argv, "--output", "-O", "--open-files-in-pager", "--ext-diff", "--textconv"):
+        return RiskClass.R3, [f"git {sub} writes a file or runs an external program"]
+    if "-c" in argv[1 : argv.index(positional[0])]:
+        return RiskClass.R2, ["git -c overrides configuration, which can run programs"]
     return RiskClass.R1, [f"git {sub} is read-only"]
 
 
@@ -510,7 +539,148 @@ def classify_psql(argv: list[str]) -> tuple[RiskClass, list[str]]:
     return RiskClass.R2, ["opens an interactive database session"]
 
 
+SED_WRITE_SCRIPT = re.compile(
+    r"(?:^|[;\n{}])\s*(?:(?:\d+|\$|/[^/]*/)(?:,(?:\d+|\$|/[^/]*/))?)?\s*!?\s*[wWe](?:\s|$)"
+    r"|s(.).*?\1.*?\1[gpiImM0-9]*[we]"
+)
+AWK_WRITE_SCRIPT = re.compile(r"system\s*\(|\|\s*getline|\b(?:print|printf)\b[^;{}]*(?:>|\|)")
+FIND_ACTIONS = (
+    "-delete", "-exec", "-execdir", "-ok", "-okdir", "-fprint", "-fprint0", "-fprintf", "-fls",
+)
+XARGS_VALUE_FLAGS = {
+    "-I", "-i", "-n", "-P", "-L", "-l", "-d", "-E", "-e", "-s", "-a", "--max-args",
+    "--max-procs", "--delimiter", "--arg-file", "--replace", "--max-lines",
+}
+CURL_WRITES = (
+    "-o", "--output", "-O", "--remote-name", "--remote-name-all", "-T", "--upload-file", "-d",
+    "--data", "--data-binary", "--data-raw", "--data-urlencode", "-F", "--form", "--json",
+)
+
+
+def classify_sed(argv: list[str]) -> tuple[RiskClass, list[str]]:
+    scripts: list[str] = []
+    positional: list[str] = []
+    take = False
+    for arg in argv[1:]:
+        if take:
+            scripts.append(arg)
+            take = False
+        elif arg in ("-e", "--expression"):
+            take = True
+        elif arg.startswith("--expression="):
+            scripts.append(arg.split("=", 1)[1])
+        elif arg == "--in-place" or arg.startswith("--in-place="):
+            return RiskClass.R3, ["sed --in-place rewrites files"]
+        elif arg in ("-f", "--file") or arg.startswith("--file="):
+            return RiskClass.R2, ["sed runs a script file not inspected here"]
+        elif arg.startswith("-") and not arg.startswith("--") and len(arg) > 1:
+            letters = arg[1:].split("e")[0].split("f")[0]
+            if "i" in letters:
+                return RiskClass.R3, ["sed -i rewrites files"]
+            if arg[1:].endswith("e"):
+                take = True
+        else:
+            positional.append(arg)
+    if not scripts and positional:
+        scripts.append(positional[0])
+    if any(SED_WRITE_SCRIPT.search(script) for script in scripts):
+        return RiskClass.R3, ["sed script writes a file or runs a command"]
+    return RiskClass.R1, ["sed only prints"]
+
+
+def classify_awk(argv: list[str]) -> tuple[RiskClass, list[str]]:
+    if _has_flag(argv, "-i", "--include") and "inplace" in " ".join(argv):
+        return RiskClass.R3, ["awk inplace rewrites files"]
+    if _has_flag(argv, "-f"):
+        return RiskClass.R2, ["awk runs a program file not inspected here"]
+    positional = [a for a in argv[1:] if not a.startswith("-")]
+    if positional and AWK_WRITE_SCRIPT.search(positional[0]):
+        return RiskClass.R3, ["awk program writes a file or runs a command"]
+    return RiskClass.R1, ["awk only prints"]
+
+
+def classify_find(argv: list[str]) -> tuple[RiskClass, list[str]]:
+    used = [a for a in argv[1:] if a in FIND_ACTIONS]
+    if used:
+        return RiskClass.R3, [f"find {used[0]} acts on what it finds"]
+    return RiskClass.R1, ["find only lists"]
+
+
+def classify_sort(argv: list[str]) -> tuple[RiskClass, list[str]]:
+    if _has_flag(argv, "-o", "--output"):
+        return RiskClass.R3, ["sort -o writes a file"]
+    return RiskClass.R1, ["sort only prints"]
+
+
+def classify_uniq(argv: list[str]) -> tuple[RiskClass, list[str]]:
+    if len([a for a in argv[1:] if not a.startswith("-")]) > 1:
+        return RiskClass.R3, ["uniq with two files writes the second"]
+    return RiskClass.R1, ["uniq only prints"]
+
+
+def classify_yq(argv: list[str]) -> tuple[RiskClass, list[str]]:
+    if _has_flag(argv, "-i", "--inplace"):
+        return RiskClass.R3, ["yq -i rewrites files"]
+    return RiskClass.R1, ["yq only prints"]
+
+
+def classify_curl(argv: list[str]) -> tuple[RiskClass, list[str]]:
+    if _has_flag(argv, *CURL_WRITES):
+        return RiskClass.R3, ["curl writes a file or sends data"]
+    method = _flag_value(argv, "-X", "--request")
+    if method and method.upper() not in ("GET", "HEAD", "OPTIONS"):
+        return RiskClass.R3, [f"curl {method.upper()} changes remote state"]
+    return RiskClass.R1, ["curl only reads"]
+
+
+def classify_wget(argv: list[str]) -> tuple[RiskClass, list[str]]:
+    if _has_flag(argv, "--spider") or _flag_value(argv, "-O", "--output-document") == "-":
+        return RiskClass.R1, ["wget prints or only checks"]
+    return RiskClass.R3, ["wget saves files"]
+
+
+def _inner(argv: list[str], value_flags: set[str], assignments: bool) -> list[str]:
+    rest = argv[1:]
+    index = 0
+    while index < len(rest):
+        arg = rest[index]
+        if arg in value_flags:
+            index += 2
+        elif arg.startswith("-") or (assignments and "=" in arg):
+            index += 1
+        else:
+            break
+    return rest[index:]
+
+
+def classify_env(argv: list[str]) -> tuple[RiskClass, list[str]]:
+    inner = _inner(argv, {"-u", "--unset", "-C", "--chdir", "-S", "--split-string"}, True)
+    if not inner:
+        return RiskClass.R1, ["env prints the environment"]
+    risk, reasons = classify_argv(inner)
+    return risk, [f"env runs {inner[0]}", *reasons]
+
+
+def classify_xargs(argv: list[str]) -> tuple[RiskClass, list[str]]:
+    inner = _inner(argv, XARGS_VALUE_FLAGS, False) or ["echo"]
+    risk, reasons = classify_argv(inner)
+    return risk, [f"xargs runs {inner[0]}", *reasons]
+
+
 BINARY_CLASSIFIERS: dict[str, Callable[[list[str]], tuple[RiskClass, list[str]]]] = {
+    "sed": classify_sed,
+    "gsed": classify_sed,
+    "awk": classify_awk,
+    "gawk": classify_awk,
+    "find": classify_find,
+    "gfind": classify_find,
+    "sort": classify_sort,
+    "uniq": classify_uniq,
+    "yq": classify_yq,
+    "curl": classify_curl,
+    "wget": classify_wget,
+    "env": classify_env,
+    "xargs": classify_xargs,
     "kubectl": classify_kubectl,
     "git": classify_git,
     "docker": classify_docker,

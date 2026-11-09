@@ -24,6 +24,8 @@ from mimir.config import get_settings, reset_settings_cache
 from mimir.eval import builds as build_bench
 from mimir.eval import investigations as investigation_bench
 from mimir.eval import tasks as coding_tasks
+from mimir.explore.run import explore as explore_flow
+from mimir.explore.run import runner_tools
 from mimir.graph.runner import EventType, InvestigationRunner, RunEvent
 from mimir.investigate.run import investigate as investigate_code
 from mimir.knowledge import sweep as operator_sweep
@@ -351,6 +353,31 @@ def dig(
 
     result = _run(investigate_code(question, known, router=runner.router, fetch=fetch,
                                    readers=readers, listener=show_stage))
+    if as_json:
+        console.print_json(json.dumps(result.as_dict(), default=str))
+    else:
+        console.print(Markdown(result.markdown()))
+
+
+@app.command("map")
+def map_command(
+    question: str = typer.Argument(..., help="How something works: a flow, feature or concept."),
+    explorers: int = typer.Option(3, "--explorers", help="Explorer agents to run in parallel."),
+    steps: int = typer.Option(6, "--steps", help="Commands each explorer may run."),
+    as_json: bool = typer.Option(False, "--json", help="Print everything as JSON."),
+) -> None:
+    """Map how something works: a map by code, explorers running read-only commands, facts cited."""
+    runner = _build_runner(quiet=True)
+    known = {r.name: r.root for r in get_repository_directory(runner.settings).all()}
+
+    def show_stage(entry: dict[str, Any]) -> None:
+        detail = {k: v for k, v in entry.items() if k not in ("stage", "seconds")}
+        console.print(Text(f"{entry['stage']} {entry['seconds']}s {detail}", style="dim"))
+
+    result = _run(explore_flow(question, known, router=runner.router, home=runner.settings.home,
+                               decider=decider_for(runner), settings=runner.settings,
+                               tools=runner_tools(runner), explorers=explorers, steps=steps,
+                               listener=show_stage))
     if as_json:
         console.print_json(json.dumps(result.as_dict(), default=str))
     else:
