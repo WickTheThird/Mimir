@@ -12,6 +12,8 @@ from mimir.agent.procedure import run_procedure
 from mimir.api.change import decider_for
 from mimir.build.run import build as build_feature_run
 from mimir.eval.coding import worktree_diff
+from mimir.explore.run import explore as explore_run
+from mimir.explore.run import runner_tools
 from mimir.investigate.run import investigate as investigate_code_run
 from mimir.logging import get_logger
 from mimir.tools.repo import get_repository_directory
@@ -145,6 +147,14 @@ def _known() -> dict[str, Path]:
 async def investigate_code_impl(request: str, fetch: bool = False) -> dict[str, Any]:
     runner = _get_runner()
     result = await investigate_code_run(request, _known(), router=runner.router, fetch=fetch)
+    return {**result.as_dict(), "report": result.markdown()}
+
+
+async def map_flow_impl(question: str) -> dict[str, Any]:
+    runner = _get_runner()
+    result = await explore_run(question, _known(), router=runner.router, home=runner.settings.home,
+                               decider=decider_for(runner), settings=runner.settings,
+                               tools=runner_tools(runner))
     return {**result.as_dict(), "report": result.markdown()}
 
 
@@ -350,6 +360,13 @@ def build_server() -> Any:
         """Check a request, ticket or question against the code: what exists, what it assumes
         that does not, where it lives at origin/main, with every claim cited and graded."""
         return await investigate_code_impl(request, fetch)
+
+    @server.tool()
+    async def map_flow(question: str) -> dict[str, Any]:
+        """Map how something works across your repositories: a map by code, explorer agents
+        running read-only commands per area, the cluster and web docs when needed, every fact
+        cited at a commit."""
+        return await map_flow_impl(question)
 
     @server.tool()
     async def build_feature(request: str) -> dict[str, Any]:

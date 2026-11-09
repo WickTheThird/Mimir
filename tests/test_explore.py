@@ -3,9 +3,11 @@
 import json
 import subprocess
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
+from mimir.api.assistant import respond
 from mimir.explore import gates
 from mimir.explore.agent import clean_path, ground
 from mimir.explore.manual import unknown_flags
@@ -13,8 +15,9 @@ from mimir.explore.mapper import build_map, concept_words
 from mimir.explore.run import explore
 from mimir.explore.shell import Ran, Refused, parse, paths_of, range_start, run, tokenize
 from mimir.investigate.repos import describe
-from mimir.llm.base import ChatResponse
+from mimir.llm.base import ChatResponse, LLMMessage
 from mimir.safety.risk import classify_argv
+from mimir.tools.repo import get_repository_directory, reset_repository_directory
 
 FILES = {
     "internal/widget/engine.go": (
@@ -325,3 +328,19 @@ async def test_no_repository_means_saying_so_not_guessing(tmp_path, repo):
         home=tmp_path / "home",
     )
     assert result.problems and not result.runs
+
+
+async def test_how_something_works_through_v1_is_answered_by_the_explorers(settings, repo):
+    directory = get_repository_directory(settings)
+    directory.register_session("app", repo, "a test project")
+    runner = SimpleNamespace(settings=settings, router=Router(), registry=None)
+    parts = [
+        p
+        async for p in respond(
+            [LLMMessage.user("how does the widget flow work in app")], runner, settings
+        )
+    ]
+    reset_repository_directory()
+    assert parts[0].text == "Understood as: how a feature flows end to end"
+    assert any(p.text.startswith("Mapped ") for p in parts if p.kind == "progress")
+    assert "cmd/app/main.go:6@" in parts[-1].text

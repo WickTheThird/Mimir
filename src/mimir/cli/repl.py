@@ -30,6 +30,8 @@ from mimir.cli.coding import (
     start_ops_view,
 )
 from mimir.config import get_settings
+from mimir.explore.run import explore as explore_flow
+from mimir.explore.run import runner_tools
 from mimir.graph.runner import EventType, InvestigationRunner
 from mimir.graph.triage import Triage, triage
 from mimir.investigate.run import investigate as investigate_code
@@ -73,6 +75,7 @@ SLASH_COMMANDS = {
     "/profile": "what the startup sweep learned about how you work",
     "/sweep": "read memory, sessions and history again",
     "/dig": "investigate a request or ticket against the code, /dig <request>",
+    "/map": "map how something works, explorers reading the code, /map <question>",
     "/build": "build a feature across repositories, /build <feature>",
     "/sessions": "list past conversations, most recent first",
     "/open": "reopen a past conversation, /open <id>",
@@ -195,6 +198,8 @@ async def run_repl(console: Console) -> None:
                 await _load_operator(console, runner, settings)
             elif isinstance(action, tuple) and action[0] == "dig":
                 await _run_interruptibly(_dig(console, runner, action[1]))
+            elif isinstance(action, tuple) and action[0] == "map":
+                await _run_interruptibly(_map(console, runner, action[1]))
             elif isinstance(action, tuple) and action[0] == "build":
                 await _run_interruptibly(_build(console, runner, action[1]))
             elif isinstance(action, AgentView):
@@ -216,6 +221,9 @@ async def run_repl(console: Console) -> None:
         intent = rule_intent(line, state is not None)
         if intent == "investigate":
             await _run_interruptibly(_dig(console, runner, line))
+            continue
+        if intent == "trace":
+            await _run_interruptibly(_map(console, runner, line))
             continue
         if intent == "continue":
             profile = getattr(runner, "operator_profile", None) or {}
@@ -263,6 +271,14 @@ def _stage_printer(console: Console) -> Any:
 async def _dig(console: Console, runner: Any, request: str) -> None:
     result = await investigate_code(request, _known_repos(runner), router=runner.router,
                                     listener=_stage_printer(console))
+    console.print(Markdown(result.markdown()))
+
+
+async def _map(console: Console, runner: Any, question: str) -> None:
+    result = await explore_flow(question, _known_repos(runner), router=runner.router,
+                                home=runner.settings.home, decider=decider_for(runner),
+                                settings=runner.settings, tools=runner_tools(runner),
+                                listener=_stage_printer(console))
     console.print(Markdown(result.markdown()))
 
 
@@ -509,7 +525,7 @@ def _handle_slash(
             console.print(Text("no profile yet: /sweep reads memory and sessions", style="dim"))
     elif command == "/sweep":
         return "sweep"
-    elif command in ("/dig", "/build"):
+    elif command in ("/dig", "/build", "/map"):
         if not argument:
             console.print(Text(f"say what to {command[1:]}: {command} <request>", style="yellow"))
             return None

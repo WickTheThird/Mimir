@@ -27,6 +27,8 @@ from mimir.build.run import Build
 from mimir.build.run import build as build_feature
 from mimir.decide import Choice, build_decider, decide_async
 from mimir.decide.local import LocalDecider
+from mimir.explore.run import Exploration, runner_tools
+from mimir.explore.run import explore as explore_flow
 from mimir.investigate.claims import Investigation
 from mimir.investigate.run import investigate as investigate_code
 from mimir.knowledge.operator import OPERATOR
@@ -96,6 +98,7 @@ class Turn:
     change: Change | None = None
     investigation: Investigation | None = None
     build: Build | None = None
+    exploration: Exploration | None = None
 
 
 
@@ -198,6 +201,12 @@ async def gather(turn: Turn, runner: Any, settings: Any) -> AsyncIterator[Part]:
             if res is not None and res.ok:
                 turn.evidence.append(res.summary)
                 return
+    if turn.intent == "trace":
+        async for part in _explore(turn, runner):
+            yield part
+        if turn.exploration is not None and turn.exploration.facts:
+            return
+        turn.exploration = None
     if turn.intent == "trace" or (turn.intent in ("locate", "explain") and phrase):
         yield Part("progress", f"Tracing `{phrase}` from its routes to its workers")
         res = await _tool(runner, "trace_feature", {"feature": phrase, "repo": turn.repo})
@@ -284,6 +293,41 @@ async def _investigate(turn: Turn, runner: Any) -> AsyncIterator[Part]:
             yield Part("progress", describe_investigation_stage(entry))
     turn.investigation = work.result()
     turn.steps += len(turn.investigation.stages)
+
+
+async def _explore(turn: Turn, runner: Any) -> AsyncIterator[Part]:
+    """How something works: a map by code, explorer sub-agents per area, every fact cited."""
+    known = {r.name: r.root for r in get_repository_directory(runner.settings).all()}
+    queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+    work = asyncio.create_task(explore_flow(
+        turn.question, known, router=runner.router, home=runner.settings.home,
+        decider=decider_for(runner), settings=runner.settings, tools=runner_tools(runner),
+        listener=queue.put_nowait))
+    while not (work.done() and queue.empty()):
+        with contextlib.suppress(TimeoutError):
+            entry = await asyncio.wait_for(queue.get(), 0.5)
+            yield Part("progress", describe_exploration_stage(entry))
+    turn.exploration = work.result()
+    turn.steps += len(turn.exploration.stages)
+
+
+def describe_exploration_stage(entry: dict[str, Any]) -> str:
+    name = str(entry.get("stage", ""))
+    if name == "scope":
+        return "Reading " + (", ".join(entry.get("repos", [])) or "no repository")
+    if name == "fetch":
+        return "Remote: " + ", ".join(f"{k} {v}" for k, v in entry.get("repos", {}).items())
+    if name == "map":
+        areas = [a for v in entry.get("areas", {}).values() for a in v]
+        return f"Mapped {len(areas)} areas: " + ", ".join(areas[:6])
+    if name == "gates":
+        return "; ".join(str(v) for k, v in entry.items() if k not in ("stage", "seconds"))
+    if name.startswith("explore"):
+        return (f"{len(entry.get('explorers', []))} explorers ran {entry.get('commands', 0)} "
+                f"commands, {entry.get('facts', 0)} facts on the code")
+    if name == "enough":
+        return str(entry.get("decision", ""))
+    return f"{name} {entry.get('seconds', '')}s"
 
 
 async def _build(turn: Turn, runner: Any) -> AsyncIterator[Part]:
@@ -551,6 +595,10 @@ async def _respond(messages: list[Any], runner: Any, settings: Any) -> AsyncIter
     if turn.investigation is not None:
         took = f"*Worked for {time.time() - started:.0f}s*"
         yield Part("answer", f"{took}\n\n{turn.investigation.markdown()}")
+        return
+    if turn.exploration is not None:
+        took = f"*Worked for {time.time() - started:.0f}s*"
+        yield Part("answer", f"{took}\n\n{turn.exploration.markdown()}")
         return
     if turn.change is not None:
         yield Part("answer", f"*Worked for {time.time() - started:.0f}s*\n\n{change_markdown(turn.change)}")
