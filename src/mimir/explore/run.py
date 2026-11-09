@@ -192,29 +192,26 @@ def map_facts(found: Map, per_file: int = 6, limit: int = 40) -> SubRun:
             )
     seen: set[tuple[str, int]] = set()
     said: set[tuple[str, str, str]] = set()
-    for area in found.areas:
-        if area.role == "core":
+    for hit in found.calls:
+        key = (hit.path, hit.caller, hit.name)
+        if (hit.path, hit.line) in seen or not hit.name or key in said:
             continue
-        for hit in area.calls_in:
-            key = (hit.path, hit.caller, hit.name)
-            if (hit.path, hit.line) in seen or not hit.name or key in said:
-                continue
-            seen.add((hit.path, hit.line))
-            said.add(key)
-            who = f"`{hit.caller}` in `{hit.path}`" if hit.caller else f"`{hit.path}`"
-            sub.facts.append(
-                Fact(
-                    f"{who} uses `{hit.name}`",
-                    "code",
-                    found.repo,
-                    found.sha,
-                    hit.path,
-                    hit.line,
-                    hit.text,
-                    area.folder,
-                    "map",
-                )
+        seen.add((hit.path, hit.line))
+        said.add(key)
+        who = f"`{hit.caller}` in `{hit.path}`" if hit.caller else f"`{hit.path}`"
+        sub.facts.append(
+            Fact(
+                f"{who} uses `{hit.name}`",
+                "code",
+                found.repo,
+                found.sha,
+                hit.path,
+                hit.line,
+                hit.text,
+                str(Path(hit.path).parent),
+                "map",
             )
+        )
     sub.facts = sub.facts[:limit]
     return sub
 

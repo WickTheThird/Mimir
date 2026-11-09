@@ -288,6 +288,7 @@ class Map:
     core_files: list[str] = field(default_factory=list)
     areas: list[Area] = field(default_factory=list)
     defines: list[Hit] = field(default_factory=list)
+    calls: list[Hit] = field(default_factory=list)
     tests: list[str] = field(default_factory=list)
     hosts: list[str] = field(default_factory=list)
     manifests: list[str] = field(default_factory=list)
@@ -485,13 +486,20 @@ def build_map(
         return [n for n in dict.fromkeys(public) if wanted(n)][:3]
 
     kinds = {n: k for d in defined.values() for n, k in d}
+
+    def relevance(name: str) -> int:
+        return 0 if any(s.lower() in name.lower() for s in stems) else 1
+
     sources: dict[str, str] = {}
-    for path in defined:
-        if role_of(path, result.core, core_files) == "core":
-            for name in names[path]:
-                if wanted(name):
-                    sources.setdefault(name, path)
-    sources = dict(list(sources.items())[:names_limit])
+    core_names = [
+        (name, path)
+        for path in defined
+        if role_of(path, result.core, core_files) == "core"
+        for name in names[path]
+        if wanted(name)
+    ]
+    for name, path in sorted(core_names, key=lambda item: relevance(item[0]))[:names_limit]:
+        sources.setdefault(name, path)
     for path in code[:6]:
         for name in leading(path):
             sources.setdefault(name, path)
@@ -530,6 +538,16 @@ def build_map(
             around = [d for d in spans if d.start <= hit.line <= d.end and d.kind == "function"]
             if around:
                 hit.caller = min(around, key=lambda d: d.end - d.start).name
+    result.calls = sorted(
+        (h for found in calls.values() for h in found),
+        key=lambda h: (
+            ORDER.index(role_of(h.path, result.core, core_files))
+            if role_of(h.path, result.core, core_files) in ORDER
+            else len(ORDER),
+            relevance(h.name),
+        ),
+    )
+    result.defines.sort(key=lambda h: (h.path, relevance(h.name), h.line))
     grouped: dict[str, Area] = {}
     for path in [*main, *calls]:
         role = role_of(path, result.core, core_files)
