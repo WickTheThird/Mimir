@@ -61,11 +61,16 @@ class LLMMessage(BaseModel):
     name: str | None = None
     tool_calls: list[ToolCall] = Field(default_factory=list)
     tool_call_id: str | None = None
+    images: list[str] = Field(default_factory=list)
 
     def to_openai(self) -> dict[str, Any]:
         payload: dict[str, Any] = {"role": self.role.value}
         # An assistant turn that only calls tools must send content: null, not "",
         payload["content"] = self.content if self.content or not self.tool_calls else None
+        if self.images:
+            payload["content"] = [{"type": "text", "text": self.content}] + [
+                {"type": "image_url", "image_url": {"url": url}} for url in self.images
+            ]
         if self.name:
             payload["name"] = self.name
         if self.tool_calls:

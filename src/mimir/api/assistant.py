@@ -16,6 +16,7 @@ from mimir.agent.ops import OpsAgent
 from mimir.agent.procedure import describe_stage
 from mimir.api.agent_mode import CLUSTER_TOOLS, pick_repo, repo_words, search_phrase
 from mimir.api.agent_mode import _overview as overview
+from mimir.api.attachments import read_images
 from mimir.api.change import (
     Change,
     change_markdown,
@@ -23,10 +24,12 @@ from mimir.api.change import (
     is_change_request,
     make_change,
 )
-from mimir.build.run import Build
+from mimir.build import store
+from mimir.build.run import PLAN_HEAD, Build
 from mimir.build.run import build as build_feature
 from mimir.decide import Choice, build_decider, decide_async
 from mimir.decide.local import LocalDecider
+from mimir.explore.errors import Located, locate, looks_like_error
 from mimir.explore.run import Exploration, runner_tools
 from mimir.explore.run import explore as explore_flow
 from mimir.investigate.claims import Investigation
@@ -54,8 +57,8 @@ from mimir.verify.grounding import check as grounding
 log = get_logger(__name__)
 
 INTENTS: tuple[str, ...] = (
-    "locate", "trace", "explain", "gap", "scope", "investigate", "build", "change", "live", "draft",
-    "revise", "continue", "chat",
+    "locate", "trace", "explain", "gap", "scope", "plan", "investigate", "build", "change", "live",
+    "draft", "revise", "continue", "chat",
 )
 INTENT_HELP = {
     "locate": "where something is in the code",
@@ -63,6 +66,8 @@ INTENT_HELP = {
     "explain": "what some code or behaviour does, or why",
     "gap": "whether we support or implement something",
     "scope": "what it would take to build or change something",
+    "plan": "map a ticket or request into steps in the code, without changing anything yet",
+    "proceed": "build the plan from the previous answer",
     "change": "make a change to the code: fix a bug, add, rename or remove something",
     "investigate": "investigate a ticket or request against the code: what exists, what it assumes",
     "build": "build a feature in steps, across files or repositories",
@@ -99,6 +104,10 @@ class Turn:
     investigation: Investigation | None = None
     build: Build | None = None
     exploration: Exploration | None = None
+    ticket: str = ""
+    only: set[int] | None = None
+    located: Located | None = None
+    notes: list[str] = field(default_factory=list)
 
 
 
@@ -123,14 +132,30 @@ INVESTIGATE = _R(r"^\s*(?:please\s+)?(?:investigate|look into|dig into|check whe
                  r"ticket\b|[A-Z]{2,6}-\d{2,6}\b)|\b(?:investigate|dig into) (?:this|the) (?:ticket|request)\b")
 FILE_PATH = re.compile(r"(?<![\w/.-])[\w/.-]+\.(?:py|go|ts|tsx|js|rs|java|kt|rb|swift|sql)\b")
 TICKET = re.compile(r"\b[A-Z]{2,6}-\d{2,6}\b|\b(?:ticket|acceptance criteria)\b")
+PLAN = _R(r"\b(?:map|plan|lay out|break down)\b[^.?!\n]{0,40}"
+          r"\bwhat (?:we|i|needs?)\b[^.?!\n]{0,30}\b(?:to ?do|chang\w*|build|implement|done)\b|"
+          r"\b(?:plan|map) (?:out )?(?:this|the|that) (?:ticket|work|change|feature|story)\b")
+TODO = _R(r"\bwhat (?:do|would|will) (?:we|i) (?:have|need) to (?:do|change|build)\b|"
+          r"\bwhat (?:we|i) (?:have|need) to ?do\b|"
+          r"\bwhat (?:exactly )?is there (?:for (?:us|me) )?to ?do\b")
+PROCEED = _R(r"^\s*(?:(?:ok|okay|yes|yep|yeah|sure|great|cool|good|perfect|nice|sounds good|"
+             r"looks good|lgtm)[,.!]*\s*)*(?:(?:then|so|now|please)\s+)?"
+             r"(?:go ahead|do it|do that|build it|implement it|make (?:it|the changes?)|"
+             r"proceed|let'?s (?:do|build) it|ship it|go for it|"
+             r"(?:do|build|implement|make) (?:only )?(?P<steps>steps? [\d ,&and]+))\b")
+NO_ERROR_LOOKUP = ("draft", "revise", "continue", "plan", "proceed", "build", "change")
 CONTINUE = _R(r"^\s*(?:ok\s+|so\s+|hey\s+)?(?:where (?:were|did) we(?: leave off)?|"
               r"where did i leave off|what was i (?:doing|working on)|pick up where|catch me up|"
               r"remind me where|what(?:'s| is) still open)")
 
 
-def rule_intent(question: str, has_history: bool, *, regions: tuple[str, ...] = ()) -> str | None:
+def rule_intent(
+    question: str, has_history: bool, *, regions: tuple[str, ...] = (), after_plan: bool = False
+) -> str | None:
     """High-precision rules; None when the question needs a judgement."""
     q = question.strip()
+    if after_plan and len(q) < 200 and PROCEED.search(q):
+        return "proceed"
     scopes = "|".join(re.escape(r) for r in (*regions, "prod", "production", "dev", "staging"))
     if re.search(rf"\b(on|in) ({scopes})\b", q, re.I):
         return "live"
@@ -143,6 +168,8 @@ def rule_intent(question: str, has_history: bool, *, regions: tuple[str, ...] = 
         return "chat"
     if has_history and len(q) < 220 and REVISE.search(q):
         return "revise"
+    if PLAN.search(q) or (TODO.search(q) and (TICKET.search(q) or len(q) > 350)):
+        return "plan"
     if re.search(r"\bwhat (exactly )?is there (for (us|me) )?to ?do\b", q, re.I):
         return "scope"
     if INVESTIGATE.search(q):
@@ -166,9 +193,14 @@ def rule_intent(question: str, has_history: bool, *, regions: tuple[str, ...] = 
 async def classify(turn: Turn, runner: Any) -> None:
     """Rules first, the decision model for the rest, chat when neither is sure."""
     regions = tuple(getattr(getattr(runner.settings, "kubernetes", None), "regions", None) or ())
-    hit = rule_intent(turn.question, bool(turn.history), regions=regions)
+    turn.ticket = planned(turn.history)
+    hit = rule_intent(
+        turn.question, bool(turn.history), regions=regions, after_plan=bool(turn.ticket)
+    )
     if hit:
         turn.intent, turn.intent_source = hit, "rule"
+        if hit == "proceed":
+            turn.only = steps_asked(turn.question)
         return
     decider = build_decider(runner.settings, router=runner.router)
     if not getattr(decider, "available", False):
@@ -183,6 +215,29 @@ async def classify(turn: Turn, runner: Any) -> None:
 
 
 
+def steps_asked(text: str) -> set[int] | None:
+    """The step numbers a go-ahead names, or None for the whole plan."""
+    asked = PROCEED.search(text.strip())
+    steps = asked.group("steps") if asked else None
+    return {int(n) for n in re.findall(r"\d+", steps)} if steps else None
+
+
+def planned(history: list[tuple[str, str]]) -> str:
+    """The request behind the latest plan answer, when no build has answered it since."""
+    answers = 0
+    for index in range(len(history) - 1, -1, -1):
+        role, text = history[index]
+        if role != "assistant":
+            continue
+        answers += 1
+        head = _strip_trail(text).lstrip()
+        if head.startswith(PLAN_HEAD):
+            return next((t for r, t in reversed(history[:index]) if r == "user"), "")
+        if head.startswith(("**Built.**", "**Partly built.**")) or answers >= 4:
+            return ""
+    return ""
+
+
 async def _tool(runner: Any, name: str, args: dict[str, Any]) -> Any:
     spec = runner.registry.get(name)
     return await spec.invoke(args, runner.tool_context(None)) if spec is not None else None
@@ -193,6 +248,18 @@ async def gather(turn: Turn, runner: Any, settings: Any) -> AsyncIterator[Part]:
     turn.tokens = code_tokens(turn.question)
     phrase = search_phrase(turn.question, exclude=repo_words(turn.repo, runner))
 
+    if turn.intent not in NO_ERROR_LOOKUP and looks_like_error(turn.question):
+        yield Part("progress", "Finding where this error is raised in the code")
+        known = {r.name: r.root for r in get_repository_directory(runner.settings).all()}
+        first = [turn.repo] if turn.repo else []
+        turn.located = await asyncio.to_thread(locate, turn.question, known, first=first)
+        turn.steps += 1
+        if turn.located.markdown():
+            turn.evidence.append(turn.located.markdown())
+    if turn.intent in ("plan", "proceed"):
+        async for part in _build(turn, runner):
+            yield part
+        return
     if turn.intent in ("locate", "explain") and turn.tokens:
         for token in turn.tokens[:2]:
             yield Part("progress", f"Following `{token}` through the code")
@@ -331,18 +398,25 @@ def describe_exploration_stage(entry: dict[str, Any]) -> str:
 
 
 async def _build(turn: Turn, runner: Any) -> AsyncIterator[Part]:
-    """A feature built by the coordinator: one worker per repository, each step reported."""
+    """A plan, or a feature built: one worker per repository, each step reported."""
     known = {r.name: r.root for r in get_repository_directory(runner.settings).all()}
+    home = runner.settings.home
+    request = turn.ticket if turn.intent == "proceed" and turn.ticket else turn.question
+    kept = store.load(home, request) if turn.intent == "proceed" else None
     queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
     work = asyncio.create_task(build_feature(
-        turn.question, known, router=runner.router, home=runner.settings.home,
-        decider=decider_for(runner), listener=queue.put_nowait))
+        request, known, router=runner.router, home=home, decider=decider_for(runner),
+        listener=queue.put_nowait, plan_only=turn.intent == "plan",
+        plan=kept[0] if kept else None, subpaths=kept[1] if kept else None, only=turn.only))
     while not (work.done() and queue.empty()):
         with contextlib.suppress(TimeoutError):
             entry = await asyncio.wait_for(queue.get(), 0.5)
             yield Part("progress", describe_build_stage(entry))
     turn.build = work.result()
     turn.steps += len(turn.build.stages)
+    if turn.intent == "plan" and turn.build.plan is not None and turn.build.plan.steps:
+        repos = turn.build.investigation.repos if turn.build.investigation else []
+        store.save(home, turn.build.plan, {r["name"]: r.get("subpath", "") for r in repos})
 
 
 def describe_build_stage(entry: dict[str, Any]) -> str:
@@ -350,6 +424,8 @@ def describe_build_stage(entry: dict[str, Any]) -> str:
     if name == "investigate":
         return f"Investigated: {', '.join(entry.get('repos', [])) or 'no repository'}"
     if name == "plan":
+        if entry.get("reused"):
+            return f"Building the plan from before: {entry.get('steps', 0)} steps"
         return f"Planned {entry.get('steps', 0)} steps"
     if name == "acceptance":
         return "Wrote acceptance tests for " + (", ".join(entry.get("written", [])) or "none")
@@ -434,6 +510,8 @@ def _label(tool: str) -> str:
     return _LABELS.get(tool, tool.replace("_", " ").capitalize())
 
 
+
+SCREENSHOT_ONLY = "Read this screenshot: what does it show, and what is wrong?"
 
 SYSTEM = """\
 You are MIMIR, a senior engineer's assistant for the operator's own services. Answer the
@@ -567,11 +645,22 @@ async def respond(messages: list[Any], runner: Any, settings: Any) -> AsyncItera
 
 async def _respond(messages: list[Any], runner: Any, settings: Any) -> AsyncIterator[Part]:
     started = time.time()
+    last = next((m for m in reversed(messages) if getattr(m, "role", "") == "user"), None)
+    images = list(getattr(last, "images", None) or [])
+    if images and last is not None and not (getattr(last, "content", "") or "").strip():
+        messages = [*messages[: messages.index(last)], LLMMessage.user(SCREENSHOT_ONLY)]
     question, history = conversation(messages)
     if not question:
         yield Part("answer", "No question found in the conversation.")
         return
     turn = Turn(question=question, history=history)
+    if images:
+        yield Part("progress", f"Reading the screenshot{'s' if len(images) > 1 else ''}")
+        seen, note = await read_images(runner.router, runner.settings, images)
+        if seen:
+            turn.question = f"{question}\n\n[Text read from the attached screenshot]\n{seen}"
+        if note:
+            turn.notes.append(note)
     try:
         await classify(turn, runner)
     except Exception as exc:  # noqa: BLE001
@@ -584,24 +673,20 @@ async def _respond(messages: list[Any], runner: Any, settings: Any) -> AsyncIter
     except Exception as exc:
         log.exception("assistant_gather_failed")
         turn.evidence.append(f"(gathering failed: {type(exc).__name__}: {exc})")
+
+    def head() -> str:
+        notes = "".join(f"\n\n_{n}_" for n in turn.notes)
+        return f"*Worked for {time.time() - started:.0f}s*{notes}\n\n"
+
     if turn.intent == "continue":
-        took = f"*Worked for {time.time() - started:.0f}s*"
-        yield Part("answer", f"{took}\n\n{_continuation(turn, runner)}")
+        yield Part("answer", head() + _continuation(turn, runner))
         return
-    if turn.build is not None:
-        took = f"*Worked for {time.time() - started:.0f}s*"
-        yield Part("answer", f"{took}\n\n{turn.build.markdown()}")
-        return
-    if turn.investigation is not None:
-        took = f"*Worked for {time.time() - started:.0f}s*"
-        yield Part("answer", f"{took}\n\n{turn.investigation.markdown()}")
-        return
-    if turn.exploration is not None:
-        took = f"*Worked for {time.time() - started:.0f}s*"
-        yield Part("answer", f"{took}\n\n{turn.exploration.markdown()}")
-        return
+    for computed in (turn.build, turn.investigation, turn.exploration):
+        if computed is not None:
+            yield Part("answer", head() + computed.markdown())
+            return
     if turn.change is not None:
-        yield Part("answer", f"*Worked for {time.time() - started:.0f}s*\n\n{change_markdown(turn.change)}")
+        yield Part("answer", head() + change_markdown(turn.change))
         return
     deterministic = turn.intent in ("locate", "trace") and turn.evidence and turn.evidence[0].startswith(("**", "`"))
     if deterministic:
@@ -621,12 +706,16 @@ async def _respond(messages: list[Any], runner: Any, settings: Any) -> AsyncIter
         text = check(turn, await answer(turn, runner))
         if turn.intent == "scope":
             text = _no_code(text, turn.question)
-    elapsed = time.time() - started
-    yield Part("answer", f"*Worked for {elapsed:.0f}s*\n\n{text}")
+    if turn.located is not None and turn.located.sites and not deterministic:
+        text = text + "\n\n" + turn.located.markdown()
+    yield Part("answer", head() + text)
 
 
 async def _overview(turn: Turn, runner: Any) -> str:
     return await overview(runner, turn.question, "\n\n".join(turn.evidence))
 
 
-__all__ = ["INTENTS", "Part", "Turn", "classify", "conversation", "respond", "rule_intent"]
+__all__ = [
+    "INTENTS", "Part", "Turn", "classify", "conversation", "planned", "respond", "rule_intent",
+    "steps_asked",
+]

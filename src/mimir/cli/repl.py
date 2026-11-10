@@ -18,8 +18,9 @@ from rich.table import Table
 from rich.text import Text
 
 from mimir import __version__
-from mimir.api.assistant import RULES, rule_intent
+from mimir.api.assistant import RULES, rule_intent, steps_asked
 from mimir.api.change import decider_for, task_name
+from mimir.build import store
 from mimir.build.run import build as build_feature
 from mimir.cli import render
 from mimir.cli.approvals import attach_cli_approvals
@@ -175,6 +176,7 @@ async def run_repl(console: Console) -> None:
     state: InvestigationState | None = None
     coding: AgentView | None = None
     ops: AgentView | None = None
+    planned = ""
 
     while True:
         try:
@@ -218,7 +220,14 @@ async def run_repl(console: Console) -> None:
             await _run_interruptibly(coding.turn(line))
             continue
 
-        intent = rule_intent(line, state is not None)
+        intent = rule_intent(line, state is not None, after_plan=bool(planned))
+        if intent == "plan":
+            planned = await _run_interruptibly(_plan(console, runner, line)) or ""
+            continue
+        if intent == "proceed":
+            await _run_interruptibly(_build(console, runner, planned, steps_asked(line)))
+            planned = ""
+            continue
         if intent == "investigate":
             await _run_interruptibly(_dig(console, runner, line))
             continue
@@ -282,10 +291,29 @@ async def _map(console: Console, runner: Any, question: str) -> None:
     console.print(Markdown(result.markdown()))
 
 
-async def _build(console: Console, runner: Any, request: str) -> None:
+async def _plan(console: Console, runner: Any, request: str) -> str:
+    """A ticket mapped into steps in the checkout here; the request it was kept under, or ''."""
+    known = _known_repos(runner)
+    here = _checkout_repo(runner)
+    if here and here not in request:
+        request = f"{request}\n\nRepository: {here}"
+    result = await build_feature(request, known, router=runner.router, home=runner.settings.home,
+                                 decider=decider_for(runner), listener=_stage_printer(console),
+                                 plan_only=True)
+    console.print(Markdown(result.markdown()))
+    if result.plan is None or not result.plan.steps:
+        return ""
+    repos = result.investigation.repos if result.investigation else []
+    store.save(runner.settings.home, result.plan, {r["name"]: r.get("subpath", "") for r in repos})
+    return request
+
+
+async def _build(console: Console, runner: Any, request: str, only: set[int] | None = None) -> None:
+    kept = store.load(runner.settings.home, request)
     result = await build_feature(request, _known_repos(runner), router=runner.router,
                                  home=runner.settings.home, decider=decider_for(runner),
-                                 listener=_stage_printer(console))
+                                 listener=_stage_printer(console), plan=kept[0] if kept else None,
+                                 subpaths=kept[1] if kept else None, only=only)
     console.print(Markdown(result.markdown()))
 
 
@@ -312,15 +340,15 @@ def _close_coding(coding: AgentView, settings: Any) -> None:
     get_repository_directory(settings).forget_session(f"{coding.task}-worktree")
 
 
-async def _run_interruptibly(coro: Any) -> None:
-    """Run a turn so Ctrl-C stops the turn rather than the session."""
+async def _run_interruptibly(coro: Any) -> Any:
+    """Run a turn so Ctrl-C stops the turn rather than the session; its result, or None."""
     task = asyncio.ensure_future(coro)
     loop = asyncio.get_running_loop()
     # Not every platform has POSIX signal handlers on the loop.
     with contextlib.suppress(NotImplementedError, RuntimeError):
         loop.add_signal_handler(signal.SIGINT, task.cancel)
     try:
-        await task
+        return await task
     except asyncio.CancelledError:
         pass
     except KeyboardInterrupt:

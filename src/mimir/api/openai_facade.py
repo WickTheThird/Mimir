@@ -57,7 +57,22 @@ class ChatMessagePayload(BaseModel):
             name=self.name,
             tool_calls=[ToolCall.from_openai(c) for c in (self.tool_calls or [])],
             tool_call_id=self.tool_call_id,
+            images=_images(self.content),
         )
+
+
+def _images(content: Any) -> list[str]:
+    """The images in a content-parts message, as the URLs or data URLs the client sent."""
+    if not isinstance(content, list):
+        return []
+    urls = []
+    for part in content:
+        if isinstance(part, dict) and part.get("type") in ("image_url", "input_image", "image"):
+            ref = part.get("image_url") or part.get("url") or ""
+            url = ref.get("url", "") if isinstance(ref, dict) else str(ref)
+            if url:
+                urls.append(url)
+    return urls
 
 
 def _flatten_content(content: Any) -> str:
@@ -142,6 +157,7 @@ async def chat_completions(
         # MIMIR is the agent. Warp's tool schemas are ignored: the loop below
         # uses MIMIR's tools and returns text, and Warp displays it.
         return await _agent_completion(payload, settings, caller)
+    messages = [m.model_copy(update={"images": []}) for m in messages]
     if payload.mimir_memory:
         messages = await _augment_with_memory(messages)
 

@@ -61,6 +61,7 @@ class ModelRouting(BaseModel):
     final_synthesis: str = "deep"
     classification: str = "fast"
     embedding: str = "embed"
+    vision: str = ""
 
 
 class ModelsConfig(BaseModel):

@@ -10,6 +10,7 @@ from mimir.agent.loop import AgentEventType, CodingAgent
 from mimir.agent.plan import plan_steps, run_plan
 from mimir.agent.procedure import run_procedure
 from mimir.api.change import decider_for
+from mimir.build import store as plan_store
 from mimir.build.run import build as build_feature_run
 from mimir.eval.coding import worktree_diff
 from mimir.explore.run import explore as explore_run
@@ -158,10 +159,20 @@ async def map_flow_impl(question: str) -> dict[str, Any]:
     return {**result.as_dict(), "report": result.markdown()}
 
 
-async def build_feature_impl(request: str) -> dict[str, Any]:
+async def build_feature_impl(
+    request: str, plan_only: bool = False, steps: list[int] | None = None
+) -> dict[str, Any]:
     runner = _get_runner()
-    result = await build_feature_run(request, _known(), router=runner.router,
-                                     home=runner.settings.home, decider=decider_for(runner))
+    home = runner.settings.home
+    kept = None if plan_only else plan_store.load(home, request)
+    result = await build_feature_run(request, _known(), router=runner.router, home=home,
+                                     decider=decider_for(runner), plan_only=plan_only,
+                                     plan=kept[0] if kept else None,
+                                     subpaths=kept[1] if kept else None,
+                                     only=set(steps) if steps else None)
+    if plan_only and result.plan is not None and result.plan.steps:
+        repos = result.investigation.repos if result.investigation else []
+        plan_store.save(home, result.plan, {r["name"]: r.get("subpath", "") for r in repos})
     return {**result.as_dict(), "report": result.markdown()}
 
 
@@ -369,10 +380,14 @@ def build_server() -> Any:
         return await map_flow_impl(question)
 
     @server.tool()
-    async def build_feature(request: str) -> dict[str, Any]:
+    async def build_feature(
+        request: str, plan_only: bool = False, steps: list[int] | None = None
+    ) -> dict[str, Any]:
         """Build a feature across repositories: investigate, plan steps, one worker per
-        repository in its own worktree, acceptance tests first, and a report with diffs."""
-        return await build_feature_impl(request)
+        repository in its own worktree, acceptance tests first, and a report with diffs.
+        plan_only maps the request into steps and changes nothing; calling again with the
+        same request builds that plan, all of it or only the given steps and what they need."""
+        return await build_feature_impl(request, plan_only, steps)
 
     @server.tool()
     async def code_task(
