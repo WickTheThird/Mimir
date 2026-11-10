@@ -5,8 +5,8 @@ __pycache__/
 .pytest_cache/
 .ruff_cache/
 .mypy_cache/
-dist/
-build/
+/dist/
+/build/
 *.egg-info/
 
 # Local runtime state. MIMIR_HOME defaults to ~/.mimir, but a repo-local
