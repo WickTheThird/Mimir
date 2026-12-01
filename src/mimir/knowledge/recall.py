@@ -8,6 +8,7 @@ import subprocess
 from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from itertools import pairwise
 from pathlib import Path
 
 STOP = {
@@ -109,8 +110,15 @@ def terms(query: str) -> list[str]:
 
 
 def _score(text: str, wanted: list[str]) -> float:
+    """Each word found counts its length; words found next to each other, as asked, count again."""
     lowered = text.lower()
-    return sum(len(t) for t in wanted if t in lowered)
+    found = sum(len(t) for t in wanted if t in lowered)
+    together = sum(
+        len(a) + len(b)
+        for a, b in pairwise(wanted)
+        if re.search(re.escape(a) + r"[\w-]{0,8}[\W_]{1,3}" + re.escape(b), lowered)
+    )
+    return found + together
 
 
 def identifier(term: str) -> bool:
@@ -277,6 +285,7 @@ def recall(
             continue
         if best is not None:
             found.append(best)
+    found.sort(key=lambda m: m.when, reverse=True)
     found.sort(key=lambda m: (-m.score, m.source != "memory"))
     unique: dict[str, Memory] = {}
     for memory in found:
