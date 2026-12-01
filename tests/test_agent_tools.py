@@ -172,3 +172,10 @@ def test_the_agent_profile_offers_few_tools_with_short_answers():
     assert clip("x" * 20, 10).startswith("x" * 10) and "cut at 10" in clip("x" * 20, 10)
     assert with_repo("fix it", "messaging-whatsapp").endswith("Repository: messaging-whatsapp")
     assert with_repo("fix messaging-whatsapp", "messaging-whatsapp") == "fix messaging-whatsapp"
+
+
+def test_a_ticket_number_alone_is_refused_with_what_to_send():
+    from mimir.mcp.agent import plan_ticket_impl
+
+    text = asyncio.run(plan_ticket_impl("MSG-3106", "messaging-whatsapp"))
+    assert "needs the ticket's text" in text

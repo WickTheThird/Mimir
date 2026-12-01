@@ -50,6 +50,11 @@ async def docs_impl(question: str, url: str = "") -> str:
 
 
 async def plan_ticket_impl(ticket: str, repo: str = "") -> str:
+    if len(ticket.split()) < 8:
+        return (
+            "plan_ticket needs the ticket's text, not only its number or title: MIMIR cannot "
+            "open the ticket tracker. Ask the operator to paste the ticket, then call again."
+        )
     result = await build_feature_impl(with_repo(ticket, repo), plan_only=True)
     return clip(str(result.get("report", "")))
 
@@ -104,7 +109,8 @@ def register(server: Any) -> Any:
     @server.tool()
     async def plan_ticket(ticket: str, repo: str = "") -> str:
         """Check a ticket against the code and plan the steps per file, changing nothing. Takes
-        minutes. repo: the repository name, when the ticket does not say."""
+        minutes. ticket: the full ticket text as pasted, never only its number. repo: the
+        repository name, when the ticket does not say."""
         return await plan_ticket_impl(ticket, repo)
 
     @server.tool()
