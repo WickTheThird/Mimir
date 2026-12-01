@@ -91,16 +91,22 @@ there.
 
 ## 5. The trial
 
+The question is whether a model on this machine alone can replace cloud AI,
+so nothing here uses a hosted model except Claude Code as the bar to beat.
 Use one real ticket you already finished, so you know the right answer.
-Run it in the same repo three ways: Claude Code, OpenCode with Qwen3.6, and
-OpenCode with GLM-5.3 from the work LiteLLM you already have configured.
-Note for each:
+Run it in the same repo two ways: Claude Code, then OpenCode (or Codex) with
+Qwen3.6. Note for each:
 
 - did it find the right files without you naming them
 - did the edits apply, and did the tests pass
 - how many times you had to correct it
 - how long a turn takes once the context is large (prefill on a Mac is the
   slow part, not generation)
+
+If Qwen3.6 falls short, the next local candidate is DeepSeek V4 Flash at
+2 bits (92 to 96 GB, so close the other models first): a much larger model,
+compressed harder, run by antirez's ds4 engine or an MLX build. Community
+numbers put it at 20 to 34 tokens a second on a 128 GB MacBook.
 
 If Qwen3.6 is close enough, MIMIR's useful pieces (the command safety check,
 read-only kubectl, pasted error to source line, the map) can go in as MCP
