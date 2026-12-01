@@ -142,3 +142,25 @@ Measured 2026-12-01: OpenCode's own starting prompt with these tools is about
 26,000 tokens. Ollama keeps one saved context, so two OpenCode sessions at
 once evict each other and each turn re-reads up to 26K tokens (2 to 3
 minutes). Run one session at a time.
+
+## Changes from the agent research (2026-12-01)
+
+From `reports/Making coding agents perform better.md`, the eleven ranked changes:
+
+| # | change | state |
+|---|---|---|
+| 1 | tool-call parsing | measured: `mimir tool-probe` gave 20/20 well-formed calls (no leaks, valid arguments), first turn and after a tool result; Ollama uses its `qwen3.5` renderer and parser, not the broken Hermes mapping. 17/20 chose the intended tool: it picks `grep` over `locate_error` and `recall` |
+| 2 | prompt cache | `mimir cache-report` reads Ollama's log: with 3 slots the live session reused 96-100% of a 45-49K prompt (1-24 s a turn). `num_ctx` is pinned at 65536 in the Modelfile and in OpenCode. Longer keep-alive: `launchctl setenv OLLAMA_KEEP_ALIVE 2h` then `brew services restart ollama` |
+| 3 | smaller starting prompt | `mimir opencode-setup`: 16 unrelated skills, the web tools and 6 of OpenCode's 8 self-management tools hidden by permission rules; the first request went from 34,795 to 18,358 characters |
+| 4 | fixed procedure in front | `code_change` tool: MIMIR's tested procedure in its own worktree, diff and apply command back; blocked hands back to OpenCode instead of a second free loop |
+| 5 | stop conditions | `check_repo` says Stop after the same failure twice; the build agent is capped at 40 steps, explore at 8 |
+| 6 | 35B-A3B trial | `deploy/opencode/trial-35b.sh`: downloads about 24 GB and runs the coding benchmark (main and both held-out sets) on both models; hours, run it when the machine is idle |
+| 7 | compact skills, forced | four skills under 1.2K characters each (`mimir-ticket`, `mimir-fix`, `mimir-verify`, `mimir-live`), anti-patterns first; the commands `/ticket`, `/fix`, `/verify`, `/live` put a skill's text into the prompt so the model does not have to choose it |
+| 8 | bounded outputs | MIMIR's tools say "characters 1 to N of M" when they cut; OpenCode's own tool output capped at 20,000 bytes and 400 lines |
+| 9 | subagent policy | `general` subagents denied; `explore` kept, at most 8 steps; exploration goes to MIMIR's tools |
+| 10 | reviewer | `check_repo` with the ticket text: after the checks pass, a fresh-context review of the diff against the ticket, its verdict (complete, missing part, regression risk) a closed choice for Kev |
+| 11 | best-of-N | `mimir overnight "<change>" --repo . --attempts 3`: whole attempts in separate worktrees, kept only if the procedure finished, the checks pass and every name the request asks for is in the diff; Kev breaks ties, never the smallest diff |
+
+Not measured yet: whether the new skills and commands raise results (needs paired
+runs with and without, plus a same-length control), and the 35B trial.
+`mimir opencode-setup` is safe to run again; it backs up the config each time.

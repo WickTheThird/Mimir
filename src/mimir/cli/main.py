@@ -17,6 +17,7 @@ from rich.text import Text
 
 from mimir import __version__
 from mimir.api.change import decider_for
+from mimir.build.overnight import overnight
 from mimir.build.run import build as build_feature
 from mimir.cli import render
 from mimir.cli.approvals import attach_cli_approvals
@@ -32,6 +33,7 @@ from mimir.investigate.run import investigate as investigate_code
 from mimir.knowledge import sweep as operator_sweep
 from mimir.logging import configure_logging
 from mimir.models.state import EnvironmentContext, InvestigationState
+from mimir.monitor.agentcheck import cache_markdown, cache_turns, probe_tool_calls
 from mimir.skills import installed as installed_skills
 from mimir.tools.repo import get_repository_directory
 
@@ -516,6 +518,52 @@ def build_command(
         console.print_json(json.dumps(result.as_dict(), default=str))
     else:
         console.print(Markdown(result.markdown()))
+
+
+@app.command("overnight")
+def overnight_command(
+    instruction: str = typer.Argument(..., help="One change in one repository."),
+    repo: Path = typer.Option(Path("."), "--repo", help="The repository checkout."),
+    attempts: int = typer.Option(3, "--attempts", min=2, max=8),
+    test_command: str = typer.Option("", "--test-command"),
+) -> None:
+    """Several whole attempts at one change, for unattended runs: checks filter, Kev breaks ties."""
+    runner = _build_runner(quiet=True)
+    root = repo.expanduser().resolve()
+    result = _run(overnight(instruction, root, router=runner.router, home=runner.settings.home,
+                            decider=decider_for(runner), attempts=attempts,
+                            test_command=test_command))
+    console.print(Markdown(result.markdown()))
+
+
+@app.command("tool-probe")
+def tool_probe(
+    model: str = typer.Option("", "--model", help="Defaults to the fast profile's model."),
+) -> None:
+    """Twenty tool calls against the local model: parsed, well formed, and the right tool."""
+    settings = get_settings()
+    profile = settings.models.profiles[settings.models.routing.fast_command]
+    report = probe_tool_calls(profile.base_url, model or profile.model)
+    console.print(Markdown(report.markdown()))
+
+
+@app.command("cache-report")
+def cache_report(
+    log: Path = typer.Option(Path("/opt/homebrew/var/log/ollama.log"), "--log"),
+    last: int = typer.Option(30, "--last"),
+) -> None:
+    """How much of each recent prompt Ollama reused from its cache, from its server log."""
+    console.print(Markdown(cache_markdown(cache_turns(log, last))))
+
+
+@app.command("opencode-setup")
+def opencode_setup() -> None:
+    """Install MIMIR into OpenCode: its tools, four short skills and commands, a lean prompt."""
+    from mimir.cli.opencode_setup import install
+
+    for line in install():
+        console.print(Text(line, style="dim"))
+    console.print("Restart OpenCode's background service to load it: opencode service restart")
 
 
 @app.command("bench-build")

@@ -166,10 +166,12 @@ def test_the_agent_profile_offers_few_tools_with_short_answers():
         "plan_ticket",
         "map_flow",
         "locate_error",
+        "code_change",
         "check_repo",
         "cluster",
     ]
-    assert clip("x" * 20, 10).startswith("x" * 10) and "cut at 10" in clip("x" * 20, 10)
+    cut = clip("x" * 20, 10)
+    assert cut.startswith("x" * 10) and "1 to 10 of 20" in cut
     assert with_repo("fix it", "messaging-whatsapp").endswith("Repository: messaging-whatsapp")
     assert with_repo("fix messaging-whatsapp", "messaging-whatsapp") == "fix messaging-whatsapp"
 
@@ -208,3 +210,95 @@ def test_compressed_codex_sessions_are_searched_and_digests_are_reused(tmp_path)
     built = digest(session, tmp_path / "cache")
     before = built.stat().st_mtime_ns
     assert digest(session, tmp_path / "cache").stat().st_mtime_ns == before
+
+
+def test_the_same_failure_twice_says_stop(tmp_path):
+    from mimir.mcp.agent import futility
+    from mimir.tools.checks import Check, Checks
+
+    failing = Checks(tmp_path, checks=[Check("tests", "pytest", False, "test_x failed at 0.12s")])
+    other = Checks(tmp_path, checks=[Check("tests", "pytest", False, "test_y failed")])
+    assert futility(tmp_path, failing) == ""
+    again = Checks(tmp_path, checks=[Check("tests", "pytest", False, "test_x failed at 0.31s")])
+    assert futility(tmp_path, again).startswith("**Stop.**")
+    assert futility(tmp_path, other) == ""
+
+
+def test_overnight_keeps_only_complete_passing_attempts_and_lets_kev_break_ties():
+    from mimir.build.overnight import Attempt, choose, missing_names
+    from mimir.decide.base import Verdict
+
+    assert missing_names("add MAX_RETRIES and use it in `send_batch`", "+MAX_RETRIES = 3") == [
+        "send_batch"
+    ]
+    worktree = SimpleNamespace(root=Path("/w"), base_commit="abc", repo_root=Path("/r"))
+    a = Attempt(1, worktree, "done", checks_pass=True, diff="small")
+    b = Attempt(2, worktree, "done", checks_pass=True, diff="complete")
+    c = Attempt(3, worktree, "done", checks_pass=True, missing=["send_batch"])
+    assert a.survives and not c.survives
+
+    class Kev:
+        name = "kev"
+        available = True
+
+        def decide(self, context, fields):
+            return {"best": Verdict("best", "attempt_2", 0.9)}
+
+    picked, how = asyncio.run(choose("task", [a, b], Kev()))
+    assert picked is b and "kev chose it" in how
+
+
+def test_ollama_log_shows_how_much_each_prompt_reused(tmp_path):
+    from mimir.monitor.agentcheck import cache_markdown, cache_turns
+
+    log = write(
+        tmp_path / "ollama.log",
+        "slot operator(): id  0 | task 7 | new prompt, n_ctx_slot = 65536, n_keep = 4, "
+        "task.n_tokens = 30000\n"
+        "slot print_timing: id  0 | task 7 | prompt eval time =  190000.00 ms / 24000 tokens (x)\n"
+        "slot operator(): id  0 | task 9 | new prompt, n_ctx_slot = 65536, n_keep = 4, "
+        "task.n_tokens = 31000\n"
+        "slot print_timing: id  0 | task 9 | prompt eval time =  4000.00 ms /   500 tokens (x)\n",
+    )
+    turns = cache_turns(log)
+    assert [(t.prompt, t.read) for t in turns] == [(30000, 24000), (31000, 500)]
+    assert "1/2 large prompts" in cache_markdown(turns)
+
+
+def test_a_tool_call_is_graded_on_parse_and_choice():
+    from mimir.monitor.agentcheck import Probe, _grade
+
+    good = _grade(
+        Probe("x", "grep", "first"),
+        {"tool_calls": [{"function": {"name": "grep", "arguments": '{"pattern": "a"}'}}]},
+    )
+    leaked = _grade(Probe("x", "grep", "first"), {"content": '<tool_call>{"name": "grep"}'})
+    broken = _grade(
+        Probe("x", "grep", "first"),
+        {"tool_calls": [{"function": {"name": "grep", "arguments": "{pattern"}}]},
+    )
+    assert good.ok and not leaked.ok and leaked.leaked and not broken.ok
+
+
+def test_opencode_setup_adds_mimir_and_keeps_the_operators_settings():
+    from mimir.cli.opencode_setup import COMMANDS, DEPLOY, PERMISSIONS, body, merged
+
+    mine = {
+        "provider": {"litellm": {"x": 1}},
+        "model": "litellm/GLM",
+        "permissions": [
+            {"action": "bash", "resource": "rm *", "effect": "deny"},
+            {"action": "skill", "resource": "*", "effect": "allow"},
+        ],
+    }
+    out = merged(mine, "/bin/mimir")
+    assert out["provider"] == mine["provider"] and out["model"] == "litellm/GLM"
+    assert out["mcp"]["servers"]["mimir"]["command"][0] == "/bin/mimir"
+    assert out["permissions"][0]["action"] == "bash" and out["permissions"][1:] == PERMISSIONS
+    assert (
+        set(out["commands"]) == set(COMMANDS) and "$ARGUMENTS" in out["commands"]["fix"]["template"]
+    )
+    assert not body(DEPLOY / "skills" / "mimir-fix" / "SKILL.md").startswith("---")
+    assert merged(out, "/bin/mimir") == out
+    for skill in (DEPLOY / "skills").iterdir():
+        assert len((skill / "SKILL.md").read_text()) < 2500

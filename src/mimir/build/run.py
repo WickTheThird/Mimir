@@ -234,6 +234,10 @@ def _last_is(root: Path, title: str) -> bool:
 
 
 def diff_since(worktree: TaskWorktree) -> str:
+    """Everything since the worktree was made, new files included."""
+    subprocess.run(
+        ["git", "-C", str(worktree.root), "add", "-N", "."], capture_output=True, check=False
+    )
     return subprocess.run(
         ["git", "-C", str(worktree.root), "diff", worktree.base_commit],
         capture_output=True,
