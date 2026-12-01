@@ -300,11 +300,14 @@ def mcp(
     transport: str = typer.Option("stdio", "--transport", help="stdio or http"),
     port: int = typer.Option(8010, "--port"),
     host: str = typer.Option("127.0.0.1", "--host"),
+    profile: str = typer.Option(
+        "full", "--profile", help="full: every tool; agent: the few tools a coding agent needs"
+    ),
 ) -> None:
-    """Serve MIMIR's capabilities as MCP tools for an outer agent such as Warp."""
+    """Serve MIMIR's capabilities as MCP tools for an outer agent such as Warp or OpenCode."""
     from mimir.mcp import serve
 
-    serve(transport=transport, host=host, port=port)
+    serve(transport=transport, host=host, port=port, profile=profile)
 
 
 @app.command()

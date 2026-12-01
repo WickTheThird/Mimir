@@ -329,9 +329,14 @@ async def search_code_impl(query: str, repo: str | None = None, limit: int = 40)
     return out
 
 
-def build_server() -> Any:
-    """The MCP server with the three tools registered."""
+def build_server(profile: str = "full") -> Any:
+    """The MCP server: every tool for an outer agent, or the few a coding agent needs."""
     from mcp.server.mcpserver import MCPServer
+
+    if profile == "agent":
+        from mimir.mcp import agent
+
+        return agent.register(MCPServer("mimir", instructions=agent.INSTRUCTIONS))
 
     server = MCPServer(
         "mimir",
@@ -450,8 +455,10 @@ class KeyRequired:
         await send({"type": "http.response.body", "body": body})
 
 
-def serve(transport: str = "stdio", host: str = "127.0.0.1", port: int = 8010) -> None:
-    server = build_server()
+def serve(
+    transport: str = "stdio", host: str = "127.0.0.1", port: int = 8010, profile: str = "full"
+) -> None:
+    server = build_server(profile)
     if transport == "stdio":
         server.run(transport="stdio")
         return

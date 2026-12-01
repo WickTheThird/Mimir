@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 import subprocess
 from collections.abc import Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -217,16 +218,20 @@ def locate(
     if not wanted and not stack:
         return result
     order = [n for n in first if n in known] + [n for n in known if n not in first]
-    for name in order:
+
+    def search(name: str) -> tuple[str, list[Site]] | None:
         root = known[name]
         ref = reference(root)
         if not ref:
-            continue
-        result.searched.append(name)
-        if wanted:
-            result.sites.extend(_grep(name, root, ref, wanted))
-        if stack:
-            result.sites.extend(_frame_sites(name, root, ref, stack))
+            return None
+        sites = _grep(name, root, ref, wanted) if wanted else []
+        return name, sites + (_frame_sites(name, root, ref, stack) if stack else [])
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        for found in pool.map(search, order):
+            if found is not None:
+                result.searched.append(found[0])
+                result.sites.extend(found[1])
     result.sites.sort(
         key=lambda s: (
             s.matched != "stack frame",

@@ -118,3 +118,27 @@ numbers put it at 20 to 34 tokens a second on a 128 GB MacBook.
 If Qwen3.6 is close enough, MIMIR's useful pieces (the command safety check,
 read-only kubectl, pasted error to source line, the map) can go in as MCP
 tools inside that agent instead of MIMIR being its own front end.
+
+## MIMIR inside OpenCode
+
+`mimir mcp --profile agent` serves seven tools for a coding agent, each
+answering in short markdown with the reading done by code:
+
+| tool | what it does | time |
+|---|---|---|
+| `recall` | your Claude Code and Codex memory notes and past sessions | about 8 s |
+| `docs` | outside docs from real pages, official sites first, failed pages said | about 5 s |
+| `plan_ticket` | the ticket checked against the code, steps per file, nothing changed | minutes |
+| `map_flow` | how a feature works, every fact at file:line | 1 to 2 min |
+| `locate_error` | the lines that raise a pasted error, in every repo here | about 16 s |
+| `check_repo` | the repo's own linters and tests, failures only | the suite's time |
+| `cluster` | live cluster questions, read-only | varies |
+
+Installed in `~/.config/opencode/opencode.json` under `mcp.servers.mimir`,
+with a 20-minute execution timeout, and `~/.config/opencode/AGENTS.md` says
+when to use each tool.
+
+Measured 2026-12-01: OpenCode's own starting prompt with these tools is about
+26,000 tokens. Ollama keeps one saved context, so two OpenCode sessions at
+once evict each other and each turn re-reads up to 26K tokens (2 to 3
+minutes). Run one session at a time.
