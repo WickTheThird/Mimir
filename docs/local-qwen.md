@@ -80,23 +80,21 @@ it is so your default does not change:
 }
 ```
 
-In OpenCode, pick it with `/models`. The model key must match the Ollama
-name exactly.
+In OpenCode, pick it with `/models`: **Qwen3.6 27B Q8 64K (local)**. Do not
+pick `qwen3.6:27b-q8_0`, which OpenCode also finds by itself: it is the same
+model on Ollama's small default context. OpenCode 2 has no `--model` flag on
+the main command; for one-off prompts use
+`opencode run -m ollama/qwen3.6-64k "..."`.
 
-Known problem: a June 2026 report (OpenCode 1.15, issue #29940) said file
-writes in Build mode failed with every local model. You run 2.0.29, so it
-may be fixed. The first thing to try is "create hello.txt containing hi". If
-that fails, use Codex below for edits.
+File writes work: on 2026-12-01 OpenCode 2.0.29 with this model created a
+file in Build mode. The trivial task took 135 s, most of it reading
+OpenCode's own system prompt and tool definitions on the first turn.
 
 ## 4. Codex CLI
 
-```bash
-codex --oss -m qwen3.6-64k
-```
-
-`--oss` uses the local Ollama server at its default address. Your
-`~/.codex/config.toml` keeps its own default model; nothing needs to change
-there.
+`codex --oss -m qwen3.6-64k` does not work: `--oss` tries to download the
+named model from Ollama's library, and `qwen3.6-64k` exists only on this
+machine. Use OpenCode.
 
 ## 5. The trial
 
