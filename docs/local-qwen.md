@@ -126,7 +126,7 @@ answering in short markdown with the reading done by code:
 
 | tool | what it does | time |
 |---|---|---|
-| `recall` | your Claude Code and Codex memory notes and past sessions | about 8 s |
+| `recall` | your Claude memory notes and every Claude Code and Codex session (subagents, archived and compressed ones too), read through digests in `~/.mimir/recall` | about 3 s |
 | `docs` | outside docs from real pages, official sites first, failed pages said | about 5 s |
 | `plan_ticket` | the ticket checked against the code, steps per file, nothing changed | minutes |
 | `map_flow` | how a feature works, every fact at file:line | 1 to 2 min |

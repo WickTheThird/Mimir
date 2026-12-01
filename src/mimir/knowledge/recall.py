@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import io
 import json
 import re
 import subprocess
@@ -10,6 +12,8 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from itertools import pairwise
 from pathlib import Path
+
+import zstandard
 
 STOP = {
     "the",
@@ -186,9 +190,62 @@ def memory_files(home: Path) -> list[Path]:
 
 
 def session_files(home: Path) -> list[Path]:
+    """Every Claude Code and Codex session, subagents and archived ones included."""
     found = list(home.glob(".claude/projects/*/*.jsonl"))
-    found += list(home.glob(".codex/sessions/**/*.jsonl"))
+    found += list(home.glob(".claude/projects/*/*/subagents/*.jsonl"))
+    for folder in (".codex/sessions", ".codex/archived_sessions"):
+        found += list(home.glob(f"{folder}/**/*.jsonl"))
+        found += list(home.glob(f"{folder}/**/*.jsonl.zst"))
     return found
+
+
+def _raw_lines(path: Path) -> Iterable[str]:
+    if path.suffix == ".zst":
+        with path.open("rb") as handle:
+            reader = zstandard.ZstdDecompressor().stream_reader(handle)
+            yield from io.TextIOWrapper(reader, encoding="utf-8", errors="replace")
+        return
+    with path.open(encoding="utf-8", errors="replace") as handle:
+        yield from handle
+
+
+def digest(path: Path, cache: Path) -> Path | None:
+    """What was said in one session, without tool output, kept until the session changes."""
+    stat = path.stat()
+    stamp = f"{stat.st_mtime_ns}:{stat.st_size}"
+    out = cache / (hashlib.sha1(str(path).encode()).hexdigest() + ".jsonl")
+    try:
+        with out.open(encoding="utf-8") as handle:
+            if json.loads(handle.readline()).get("stamp") == stamp:
+                return out
+    except (OSError, ValueError):
+        pass
+    cache.mkdir(parents=True, exist_ok=True)
+    partial = out.with_suffix(".partial")
+    try:
+        with partial.open("w", encoding="utf-8") as handle:
+            handle.write(json.dumps({"stamp": stamp, "path": str(path)}) + "\n")
+            for line in _raw_lines(path):
+                if len(line) > LONGEST:
+                    continue
+                for when, text in _texts(line):
+                    if text.strip():
+                        handle.write(json.dumps({"w": when, "t": text}) + "\n")
+    except (OSError, zstandard.ZstdError):
+        partial.unlink(missing_ok=True)
+        return None
+    partial.replace(out)
+    return out
+
+
+def digests(home: Path, cache: Path) -> dict[Path, Path]:
+    """Each session's digest, built only for sessions that are new or changed."""
+    built: dict[Path, Path] = {}
+    for path in session_files(home):
+        done = digest(path, cache)
+        if done is not None:
+            built[done] = path
+    return built
 
 
 def _project(path: Path, home: Path) -> str:
@@ -249,7 +306,12 @@ def _candidates(files: list[Path], wanted: list[str], limit: int) -> list[Path]:
 
 
 def recall(
-    query: str, *, home: Path | None = None, limit: int = 8, files: int = 60
+    query: str,
+    *,
+    home: Path | None = None,
+    cache: Path | None = None,
+    limit: int = 8,
+    files: int = 60,
 ) -> list[Memory]:
     """The best matching memory notes and session messages, memory notes first at equal score."""
     home = home or Path.home()
@@ -268,20 +330,22 @@ def recall(
             if piece:
                 where = str(path.relative_to(home)) if path.is_relative_to(home) else str(path)
                 found.append(Memory("memory", where, _date(path), piece, score + MEMORY_BONUS))
-    for path in _candidates(session_files(home), wanted, files):
+    sources = digests(home, cache or home / ".mimir" / "recall")
+    for summary in _candidates(list(sources), wanted, files):
+        path = sources[summary]
         best: Memory | None = None
         try:
-            with path.open(encoding="utf-8", errors="replace") as handle:
+            with summary.open(encoding="utf-8", errors="replace") as handle:
+                handle.readline()
                 for line in handle:
-                    if len(line) > LONGEST or not enough(line, wanted, need):
+                    if not enough(line, wanted, need):
                         continue
-                    for when, text in _texts(line):
-                        score, piece = best_passage(text, wanted, need)
-                        if piece and (best is None or score > best.score):
-                            best = Memory(
-                                "session", _project(path, home), when or _date(path), piece, score
-                            )
-        except OSError:
+                    said = json.loads(line)
+                    score, piece = best_passage(said["t"], wanted, need)
+                    if piece and (best is None or score > best.score):
+                        when = said.get("w") or _date(path)
+                        best = Memory("session", _project(path, home), when, piece, score)
+        except (OSError, ValueError):
             continue
         if best is not None:
             found.append(best)
@@ -305,4 +369,4 @@ def markdown(query: str, found: list[Memory]) -> str:
     return "\n".join(lines)
 
 
-__all__ = ["Memory", "markdown", "recall", "terms"]
+__all__ = ["Memory", "digest", "digests", "markdown", "recall", "session_files", "terms"]

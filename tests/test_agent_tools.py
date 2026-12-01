@@ -179,3 +179,32 @@ def test_a_ticket_number_alone_is_refused_with_what_to_send():
 
     text = asyncio.run(plan_ticket_impl("MSG-3106", "messaging-whatsapp"))
     assert "needs the ticket's text" in text
+
+
+def test_compressed_codex_sessions_are_searched_and_digests_are_reused(tmp_path):
+    import zstandard
+
+    from mimir.knowledge.recall import digest
+
+    line = json.dumps(
+        {
+            "type": "response_item",
+            "timestamp": "2026-04-01T09:00:00Z",
+            "payload": {
+                "type": "message",
+                "role": "assistant",
+                "content": [
+                    {"type": "output_text", "text": "Lorcan is unblocked once MSG-6608 ships"}
+                ],
+            },
+        }
+    )
+    session = tmp_path / ".codex/sessions/2026/04/01/rollout-1.jsonl.zst"
+    session.parent.mkdir(parents=True)
+    session.write_bytes(zstandard.ZstdCompressor().compress((line + "\n").encode()))
+    found = recall("Lorcan unblocked MSG-6608", home=tmp_path, cache=tmp_path / "cache")
+    assert found and found[0].source == "session" and found[0].where == "codex"
+    assert found[0].when == "2026-04-01" and "MSG-6608" in found[0].text
+    built = digest(session, tmp_path / "cache")
+    before = built.stat().st_mtime_ns
+    assert digest(session, tmp_path / "cache").stat().st_mtime_ns == before

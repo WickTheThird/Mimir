@@ -1181,6 +1181,7 @@ dependencies = [
     { name = "tree-sitter-language-pack" },
     { name = "typer" },
     { name = "uvicorn", extra = ["standard"] },
+    { name = "zstandard" },
 ]
 
 [package.optional-dependencies]
@@ -1243,6 +1244,7 @@ requires-dist = [
     { name = "typer", specifier = ">=0.12" },
     { name = "types-pyyaml", marker = "extra == 'dev'" },
     { name = "uvicorn", extras = ["standard"], specifier = ">=0.29" },
+    { name = "zstandard", specifier = ">=0.23" },
 ]
 provides-extras = ["postgres", "mlx", "search", "dev"]
 
