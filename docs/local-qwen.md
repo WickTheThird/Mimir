@@ -1,0 +1,107 @@
+# Qwen3.6-27B as a local coding agent
+
+A local model in an agent you already have: OpenCode or Codex CLI, served by
+Ollama. Nothing here changes MIMIR. The point is a fair trial on a real
+ticket before building anything else.
+
+This machine: M4 Max, 128 GB, about 500 GB free, Ollama 0.32.5, OpenCode
+2.0.29, Codex CLI 0.146.
+
+## Why this model
+
+Qwen3.6-27B's official card reports SWE-bench Verified 77.2 and
+Terminal-Bench 2.0 59.3. Opus 4.5 reports 80.9 and 59.8; Opus 4.6 reports 65.4
+on Terminal-Bench 2.0. These are vendor numbers, at full precision, in each
+vendor's own agent harness. The 8-bit build below should lose little of
+that, but nobody has measured it on your repositories yet.
+
+## 1. Download (on power, about 30 GB)
+
+Start Ollama first (open the app, or `brew services start ollama`). The
+`client version` warning from `ollama --version` means the server is not
+running.
+
+```bash
+ollama pull qwen3.6:27b-q8_0
+```
+
+The 4-bit default (`qwen3.6:27b`, 17 GB) is faster and a little worse.
+Ollama also lists an MLX build, `qwen3.6:27b-coding-mxfp8` (31 GB), which may
+be faster on Apple silicon; try it second.
+
+## 2. Give it a real context window
+
+Ollama's default context is far too small for an agent, and a small window
+is the usual cause of broken tool calls. Make a 64K variant (the KV cache adds
+about 4 GB):
+
+```bash
+printf 'FROM qwen3.6:27b-q8_0\nPARAMETER num_ctx 65536\n' > ~/.ollama/qwen36-64k.Modelfile
+```
+
+```bash
+ollama create qwen3.6-64k -f ~/.ollama/qwen36-64k.Modelfile
+```
+
+Check it loads fully on the GPU with the right context:
+
+```bash
+ollama run qwen3.6-64k "reply with ok" && ollama ps
+```
+
+`ollama ps` should show `100% GPU` and a context of 65536.
+
+## 3. OpenCode
+
+Your `~/.config/opencode/opencode.json` already has the `litellm` provider.
+Add an `ollama` entry next to it inside `"provider"`, and leave `"model"` as
+it is so your default does not change:
+
+```json
+"ollama": {
+  "npm": "@ai-sdk/openai-compatible",
+  "name": "Ollama (local)",
+  "options": { "baseURL": "http://localhost:11434/v1", "apiKey": "ollama" },
+  "models": {
+    "qwen3.6-64k": {
+      "name": "Qwen3.6 27B Q8 64K",
+      "limit": { "context": 65536, "output": 16384 }
+    }
+  }
+}
+```
+
+In OpenCode, pick it with `/models`. The model key must match the Ollama
+name exactly.
+
+Known problem: a June 2026 report (OpenCode 1.15, issue #29940) said file
+writes in Build mode failed with every local model. You run 2.0.29, so it
+may be fixed. The first thing to try is "create hello.txt containing hi". If
+that fails, use Codex below for edits.
+
+## 4. Codex CLI
+
+```bash
+codex --oss -m qwen3.6-64k
+```
+
+`--oss` uses the local Ollama server at its default address. Your
+`~/.codex/config.toml` keeps its own default model; nothing needs to change
+there.
+
+## 5. The trial
+
+Use one real ticket you already finished, so you know the right answer.
+Run it in the same repo three ways: Claude Code, OpenCode with Qwen3.6, and
+OpenCode with GLM-5.3 from the work LiteLLM you already have configured.
+Note for each:
+
+- did it find the right files without you naming them
+- did the edits apply, and did the tests pass
+- how many times you had to correct it
+- how long a turn takes once the context is large (prefill on a Mac is the
+  slow part, not generation)
+
+If Qwen3.6 is close enough, MIMIR's useful pieces (the command safety check,
+read-only kubectl, pasted error to source line, the map) can go in as MCP
+tools inside that agent instead of MIMIR being its own front end.
