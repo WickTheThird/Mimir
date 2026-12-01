@@ -150,7 +150,7 @@ From `reports/Making coding agents perform better.md`, the eleven ranked changes
 | # | change | state |
 |---|---|---|
 | 1 | tool-call parsing | measured: `mimir tool-probe` gave 20/20 well-formed calls (no leaks, valid arguments), first turn and after a tool result; Ollama uses its `qwen3.5` renderer and parser, not the broken Hermes mapping. 17/20 chose the intended tool: it picks `grep` over `locate_error` and `recall` |
-| 2 | prompt cache | `mimir cache-report` reads Ollama's log: with 3 slots the live session reused 96-100% of a 45-49K prompt (1-24 s a turn). `num_ctx` is pinned at 65536 in the Modelfile and in OpenCode. Longer keep-alive: `launchctl setenv OLLAMA_KEEP_ALIVE 2h` then `brew services restart ollama` |
+| 2 | prompt cache | `mimir cache-report` reads Ollama's log: the live session reused 96-100% of a 45-49K prompt (1-24 s a turn). Ollama serves this model one request at a time ("architecture does not currently support parallel requests" for qwen35), so OLLAMA_NUM_PARALLEL has no effect and a bench run queues behind OpenCode. `num_ctx` is pinned at 65536 in the Modelfile and in OpenCode. Longer keep-alive: `launchctl setenv OLLAMA_KEEP_ALIVE 2h` then `brew services restart ollama` |
 | 3 | smaller starting prompt | `mimir opencode-setup`: 16 unrelated skills, the web tools and 6 of OpenCode's 8 self-management tools hidden by permission rules; the first request went from 34,795 to 18,358 characters |
 | 4 | fixed procedure in front | `code_change` tool: MIMIR's tested procedure in its own worktree, diff and apply command back; blocked hands back to OpenCode instead of a second free loop |
 | 5 | stop conditions | `check_repo` says Stop after the same failure twice; the build agent is capped at 40 steps, explore at 8 |
