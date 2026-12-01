@@ -51,6 +51,15 @@ ollama run qwen3.6-64k "reply with ok" && ollama ps
 
 `ollama ps` should show `100% GPU` and a context of 65536.
 
+Measured here on 2026-12-01 (q8_0, 64K): loads in 5.5 s, 32 GB resident,
+generates about 15 tokens a second, reads a prompt at about 187 tokens a
+second (a 640-line Python file, 9,757 tokens, took 52 s). Tool calls through
+`/v1/chat/completions` come back as proper `tool_calls`. Reading is the cost
+to watch: a cold 40K-token context is about 3.5 minutes. Ollama reuses the
+shared start of the prompt between turns, so later turns mostly pay only for
+what is new. If turns still feel slow, try the 4-bit `qwen3.6:27b` or the MLX
+`qwen3.6:27b-coding-mxfp8` and compare.
+
 ## 3. OpenCode
 
 Your `~/.config/opencode/opencode.json` already has the `litellm` provider.
