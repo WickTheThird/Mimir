@@ -113,6 +113,35 @@ def _day(ms: int | None) -> str:
     return datetime.fromtimestamp(int(ms) / 1000, UTC).strftime("%Y-%m-%d")
 
 
+def _has_parts(db: sqlite3.Connection) -> bool:
+    found = db.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='session_part'"
+    ).fetchone()
+    return found is not None
+
+
+def messages(db: sqlite3.Connection, session_id: str) -> list[tuple[str, dict[str, Any], int, int]]:
+    """A session's messages in order, with content from session_part where OpenCode keeps it now."""
+    parts: dict[str, list[dict[str, Any]]] = {}
+    if _has_parts(db):
+        for message_id, data in db.execute(
+            "SELECT message_id, data FROM session_part WHERE session_id=? ORDER BY ordinal",
+            (session_id,),
+        ):
+            parts.setdefault(message_id, []).append(_load(data))
+    found = []
+    for message_id, kind, data, created, updated in db.execute(
+        "SELECT id, type, data, time_created, time_updated FROM session_message "
+        "WHERE session_id=? ORDER BY seq",
+        (session_id,),
+    ):
+        message = _load(data)
+        if not message.get("content") and message_id in parts:
+            message["content"] = parts[message_id]
+        found.append((kind, message, int(created or 0), int(updated or 0)))
+    return found
+
+
 def _texts(content: Any) -> str:
     if isinstance(content, str):
         return content
@@ -160,9 +189,19 @@ def digests(home: Path, cache: Path) -> dict[Path, Path]:
                 "SELECT s.id, s.directory, count(m.id), max(m.time_updated) FROM session_v2 s "
                 "LEFT JOIN session_message m ON m.session_id = s.id GROUP BY s.id"
             ).fetchall()
+            parts = (
+                dict(
+                    db.execute(
+                        "SELECT session_id, count(*) || ':' || max(time_updated) "
+                        "FROM session_part GROUP BY session_id"
+                    ).fetchall()
+                )
+                if _has_parts(db)
+                else {}
+            )
             for session_id, directory, count, updated in rows:
                 out = cache / f"opencode-{session_id}.jsonl"
-                stamp = f"{count}:{updated}"
+                stamp = f"{count}:{updated}:{parts.get(session_id, '')}"
                 if not _fresh(out, stamp):
                     _write_digest(db, session_id, out, stamp)
                 built[out] = source_path(str(directory), session_id)
@@ -184,11 +223,8 @@ def _write_digest(db: sqlite3.Connection, session_id: str, out: Path, stamp: str
     partial = out.with_suffix(".partial")
     with partial.open("w", encoding="utf-8") as handle:
         handle.write(json.dumps({"stamp": stamp, "path": f"opencode:{session_id}"}) + "\n")
-        for kind, data, created in db.execute(
-            "SELECT type, data, time_created FROM session_message WHERE session_id=? ORDER BY seq",
-            (session_id,),
-        ):
-            for text in spoken(kind, _load(data)):
+        for kind, message, created, _ in messages(db, session_id):
+            for text in spoken(kind, message):
                 if text.strip():
                     handle.write(json.dumps({"w": _day(created), "t": text}) + "\n")
     partial.replace(out)
@@ -281,12 +317,9 @@ def _findings(text: str) -> list[str]:
 
 
 def _final_text(db: sqlite3.Connection, session_id: str) -> str:
-    for (data,) in db.execute(
-        "SELECT data FROM session_message WHERE session_id=? AND type='assistant' "
-        "ORDER BY seq DESC LIMIT 5",
-        (session_id,),
-    ):
-        text = "\n".join(spoken("assistant", _load(data))).strip()
+    said = [m for kind, m, _, _ in messages(db, session_id) if kind == "assistant"]
+    for message in reversed(said[-5:]):
+        text = "\n".join(spoken("assistant", message)).strip()
         if text:
             return text
     return ""
@@ -346,12 +379,8 @@ def _reviewer(record: SessionRecord, text: str) -> None:
 def _walk(db: sqlite3.Connection, record: SessionRecord) -> None:
     tools: Counter[str] = Counter()
     edit_seen = False
-    for kind, data, updated in db.execute(
-        "SELECT type, data, time_updated FROM session_message WHERE session_id=? ORDER BY seq",
-        (record.session_id,),
-    ):
-        record.updated_ms = max(record.updated_ms, int(updated or 0))
-        message = _load(data)
+    for kind, message, _, updated in messages(db, record.session_id):
+        record.updated_ms = max(record.updated_ms, updated)
         if kind == "user":
             record.prompts += 1
             if not record.first_prompt:

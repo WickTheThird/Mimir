@@ -255,3 +255,38 @@ def test_remember_tool_saves_into_the_session_folder(tmp_path, monkeypatch):
     assert len(notes) == 1
     found = recall("register.sh stored PIN", home=tmp_path)
     assert found and found[0].source == "memory"
+
+
+def test_messages_read_content_that_opencode_keeps_in_session_part(tmp_path):
+    path = build(
+        tmp_path,
+        {
+            "ses_p": {
+                "messages": [
+                    ("user", {"text": "Who should answer ops questions about WhatsApp?"}),
+                    ("assistant", {"content": []}),
+                ]
+            }
+        },
+    )
+    db = sqlite3.connect(path)
+    db.execute(
+        "CREATE TABLE session_part (message_id TEXT, session_id TEXT, ordinal INTEGER, "
+        "type TEXT, call_id TEXT, time_created INTEGER, time_updated INTEGER, data TEXT)"
+    )
+    parts = [
+        said("Operations answer first; write the playbook into Confluence"),
+        tool("edit", given={"filePath": f"{REPO}/playbook.md"}),
+    ]
+    for ordinal, part in enumerate(parts):
+        db.execute(
+            "INSERT INTO session_part VALUES(?,?,?,?,?,?,?,?)",
+            ("ses_p-1", "ses_p", ordinal, part["type"], None, DAY, DAY, json.dumps(part)),
+        )
+    db.commit()
+    db.close()
+    found = recall("playbook Confluence operations", home=tmp_path)
+    assert found and "Confluence" in found[0].text
+    record = opencode.summarize(tmp_path, "ses_p")
+    assert record.edited == [f"{REPO}/playbook.md"]
+    assert "Confluence" in record.final_text

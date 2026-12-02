@@ -162,16 +162,29 @@ export default {
         const result = await gate(sessionID, where)
         if (result !== "failed") await nudge(sessionID)
       }
-      await run(MIMIR, ["record-session", sessionID], where, { PYTHONPATH: "" }, 60000)
+      const recorded = await run(MIMIR, ["record-session", sessionID], where, { PYTHONPATH: "" }, 60000)
+      note(sessionID, recorded.ok ? "recorded" : "record_failed", recorded.out.split("\n").slice(-1)[0] ?? "")
       await refresh(where)
     }
 
-    void (async () => {
-      for await (const event of ctx.event.subscribe() as AsyncIterable<any>) {
-        if (event?.type !== "session.idle") continue
-        const where = String(event.location?.directory ?? directory)
-        idle(String(event.data?.sessionID), where).catch(() => {})
+    const watch = async () => {
+      for (let attempt = 0; attempt < 50; attempt++) {
+        try {
+          note("", "subscribed", `${directory} attempt ${attempt + 1}`)
+          for await (const event of ctx.event.subscribe({ types: ["session.idle"] }) as AsyncIterable<any>) {
+            const sessionID = String(event?.data?.sessionID ?? event?.properties?.sessionID ?? "")
+            if (event?.type !== "session.idle" || !sessionID) continue
+            const where = String(event.location?.directory ?? directory)
+            idle(sessionID, where).catch((error) => note(sessionID, "idle_failed", String(error)))
+          }
+          note("", "stream_ended", directory)
+        } catch (error) {
+          note("", "stream_failed", `${directory}: ${String(error)}`)
+        }
+        await new Promise((done) => setTimeout(done, 5000))
       }
-    })().catch(() => {})
+    }
+
+    void watch()
   },
 }

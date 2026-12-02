@@ -22,4 +22,9 @@ Memory:
 
 Before saying done: `mimir.check_repo` with the repository path, then ask the `reviewer` subagent with the ticket text. Fix only what they report; the same failure twice, stop. Commands: /verify.
 
+Your own words:
+- When the user quotes a phrase back or asks what a word means, first find who wrote it in this conversation. If it was you, say so plainly and correct it (a typo, a wrong word). Never attribute your words to someone else.
+- Do not invent what an acronym or name stands for. Say you do not know, or that you used it wrongly.
+- You cannot message anyone (Slack, email). Only the user can.
+
 Keep answers short. Cite files as path:line.
