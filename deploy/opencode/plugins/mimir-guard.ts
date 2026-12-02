@@ -1,0 +1,128 @@
+import { execFile } from "node:child_process"
+import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync } from "node:fs"
+import { homedir } from "node:os"
+import { dirname, isAbsolute, join, resolve } from "node:path"
+
+const MIMIR = "__MIMIR__"
+const HOME = homedir()
+const PATH = [process.env.PATH ?? "", "/opt/homebrew/bin", "/usr/local/bin", "/usr/local/go/bin", join(HOME, "go", "bin")].join(":")
+const LOG = join(HOME, ".mimir", "opencode-requests.jsonl")
+const FACTS_LIMIT = 8000
+const ROUNDS = 2
+const EDIT_TOOLS = new Set(["edit", "write", "patch", "multiedit", "apply_patch"])
+
+const run = (cmd: string, args: string[], cwd: string, env: Record<string, string> = {}, timeout = 180000) =>
+  new Promise<{ ok: boolean; out: string }>((done) =>
+    execFile(cmd, args, { cwd, timeout, maxBuffer: 8 << 20, env: { ...process.env, PATH, ...env } }, (error, stdout, stderr) =>
+      done({ ok: !error, out: `${stdout ?? ""}${stderr ?? ""}`.trim() }),
+    ),
+  )
+
+const moduleRoot = (file: string) => {
+  let dir = dirname(file)
+  while (dir !== dirname(dir)) {
+    if (existsSync(join(dir, "go.mod"))) return dir
+    dir = dirname(dir)
+  }
+  return ""
+}
+
+const goEnv = (root: string): Record<string, string> => {
+  for (const name of ["Makefile", "Dockerfile"]) {
+    const path = join(root, name)
+    const found = existsSync(path) ? readFileSync(path, "utf8").match(/GOEXPERIMENT=([\w,]+)/) : null
+    if (found) return { GOEXPERIMENT: found[1] }
+  }
+  return {}
+}
+
+const facts = (directory: string) => {
+  const dir = join(directory, "docs", "external")
+  if (!existsSync(dir)) return ""
+  const text = readdirSync(dir)
+    .filter((name) => name.endsWith(".md"))
+    .sort()
+    .map((name) => `### docs/external/${name}\n${readFileSync(join(dir, name), "utf8").trim()}`)
+    .join("\n\n")
+  if (!text) return ""
+  return `Pinned facts about outside APIs for this repository. They are authoritative: use these exact names and paths, never guess others.\n\n${text}`.slice(0, FACTS_LIMIT)
+}
+
+const fileOf = (input: unknown) => {
+  const value = (input ?? {}) as Record<string, unknown>
+  return String(value.filePath ?? value.path ?? value.file ?? "")
+}
+
+const local = (url: string) => !url || /^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])(:\d+)?(\/|$)/.test(url)
+
+export default {
+  id: "mimir-guard",
+  async setup(ctx: any) {
+    const directory = String(ctx.location?.directory ?? process.cwd())
+    const rounds = new Map<string, number>()
+    const checked = new Map<string, string>()
+
+    await ctx.session.hook("model.request", (event: any) => {
+      try {
+        mkdirSync(dirname(LOG), { recursive: true })
+        const url = String(event.baseURL ?? "")
+        appendFileSync(
+          LOG,
+          JSON.stringify({ time: new Date().toISOString(), kind: event.kind, agent: event.agent, model: event.model, baseURL: url, local: local(url) }) + "\n",
+        )
+      } catch {}
+    })
+
+    const pin = (event: any) => {
+      const text = facts(directory)
+      if (text) event.system.push({ type: "text", text })
+    }
+    await ctx.session.hook("context", pin)
+    await ctx.session.hook("compaction", pin)
+
+    await ctx.tool.hook("execute.after", async (event: any) => {
+      if (event.status !== "completed" || !EDIT_TOOLS.has(event.tool)) return
+      const raw = fileOf(event.input)
+      if (!raw.endsWith(".go")) return
+      const file = isAbsolute(raw) ? raw : resolve(directory, raw)
+      const root = moduleRoot(file)
+      if (!root) return
+      const vet = await run("go", ["vet", "./..."], root, goEnv(root), 120000)
+      if (vet.ok) return
+      const content = typeof event.result.content === "string" ? event.result.content : ""
+      event.result = {
+        ...event.result,
+        content: `${content}\n\ngo vet ./... FAILED after this edit (it compiles _test.go files too). Fix this before anything else:\n${vet.out.slice(-4000)}`,
+      }
+    })
+
+    const gate = async (sessionID: string, where: string) => {
+      if (!existsSync(join(where, "go.mod"))) return
+      const status = await run("git", ["status", "--porcelain", "--", "*.go"], where, {}, 30000)
+      if (!status.ok || !status.out) return
+      const diff = await run("git", ["diff", "HEAD", "--", "*.go"], where, {}, 30000)
+      const key = `${status.out}\n${diff.out}`
+      if (checked.get(sessionID) === key) return
+      checked.set(sessionID, key)
+      const result = await run(MIMIR, ["check", where], where, { PYTHONPATH: "" }, 1800000)
+      if (result.ok) return
+      const used = rounds.get(sessionID) ?? 0
+      if (used >= ROUNDS) return
+      rounds.set(sessionID, used + 1)
+      await ctx.session.synthetic({
+        sessionID,
+        text: `The repository gate (mimir.check_repo) fails on the current changes (round ${used + 1} of ${ROUNDS}). Fix only what it reports, then run it again. Do not say done until it passes; if the same failure comes back, stop and report it.\n\n${result.out.slice(-6000)}`,
+        description: "mimir check failed",
+        resume: true,
+      })
+    }
+
+    void (async () => {
+      for await (const event of ctx.event.subscribe() as AsyncIterable<any>) {
+        if (event?.type !== "session.idle") continue
+        const where = String(event.location?.directory ?? directory)
+        gate(String(event.data?.sessionID), where).catch(() => {})
+      }
+    })().catch(() => {})
+  },
+}

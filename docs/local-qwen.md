@@ -154,7 +154,7 @@ From `reports/Making coding agents perform better.md`, the eleven ranked changes
 | 3 | smaller starting prompt | `mimir opencode-setup`: 16 unrelated skills, the web tools and 6 of OpenCode's 8 self-management tools hidden by permission rules; the first request went from 34,795 to 18,358 characters |
 | 4 | fixed procedure in front | `code_change` tool: MIMIR's tested procedure in its own worktree, diff and apply command back; blocked hands back to OpenCode instead of a second free loop |
 | 5 | stop conditions | `check_repo` says Stop after the same failure twice; the build agent is capped at 40 steps, explore at 8 |
-| 6 | 35B-A3B trial | `deploy/opencode/trial-35b.sh`: downloads about 24 GB and runs the coding benchmark (main and both held-out sets) on both models; hours, run it when the machine is idle |
+| 6 | 35B-A3B trial | measured 2026-12-01 with `deploy/opencode/trial-35b.sh`, one run each, see below; the 35B is now the default |
 | 7 | compact skills, forced | four skills under 1.2K characters each (`mimir-ticket`, `mimir-fix`, `mimir-verify`, `mimir-live`), anti-patterns first; the commands `/ticket`, `/fix`, `/verify`, `/live` put a skill's text into the prompt so the model does not have to choose it |
 | 8 | bounded outputs | MIMIR's tools say "characters 1 to N of M" when they cut; OpenCode's own tool output capped at 20,000 bytes and 400 lines |
 | 9 | subagent policy | `general` subagents denied; `explore` kept, at most 8 steps; exploration goes to MIMIR's tools |
@@ -162,5 +162,40 @@ From `reports/Making coding agents perform better.md`, the eleven ranked changes
 | 11 | best-of-N | `mimir overnight "<change>" --repo . --attempts 3`: whole attempts in separate worktrees, kept only if the procedure finished, the checks pass and every name the request asks for is in the diff; Kev breaks ties, never the smallest diff |
 
 Not measured yet: whether the new skills and commands raise results (needs paired
-runs with and without, plus a same-length control), and the 35B trial.
+runs with and without, plus a same-length control).
 `mimir opencode-setup` is safe to run again; it backs up the config each time.
+
+## 27B against 35B-A3B (2026-12-01)
+
+`mimir bench --mode procedure`, one run per model, results in
+`~/.mimir/bench/trial-20261201-1919/`:
+
+| corpus | qwen3.6-64k (27B Q8) | qwen3.6-35b-64k (35B-A3B) |
+|---|---|---|
+| main (20) | 19, pairs 0.9, 7,304 s | 19, pairs 0.9, 1,197 s |
+| heldout1 (10) | 8, pairs 0.8, 3,324 s | 10, pairs 1.0, 843 s |
+| heldout2 (10) | 8, pairs 0.6, 4,536 s | 7, pairs 0.6, 819 s |
+| total (40) | 35, 4.2 h | 36, 48 min |
+
+The 35B is as good on this corpus and 5.3 times faster. Both fail
+`h2-feature-alerts-sorted` (they wrongly decide the code already sorts) and
+`h2-feature-csv-header`, so those two are hard cases, not model differences.
+One run each: a one-task gap is within noise; three replicates are needed
+before calling a small difference. Both held-out sets were used for tuning
+earlier, so they compare models fairly but are not clean held-out scores.
+
+## Closing the MSG-3106 gaps (2026-12-02)
+
+From `reports/Closing local agent gaps in OpenCode.md`. `mimir opencode-setup` installs all of it:
+
+| gap | change |
+|---|---|
+| company endpoint as default | top-level model and the hidden `compaction`, `title` and `summary` agents pinned to `ollama/qwen3.6-35b-64k`; `share: disabled`. The guard plugin logs every model request (kind, model, base URL, local or not) to `~/.mimir/opencode-requests.jsonl` |
+| tests that never compiled | plugin `mimir-guard`: `go vet ./...` after every Go edit, failures appended to the edit result. `go build` skips `_test.go`; vet does not |
+| done without running checks | on `session.idle` with changed Go files the plugin runs `mimir check`; a failure becomes a synthetic message that resumes the session, at most twice |
+| one gate | `mimir check` (and `check_repo`): the repo's `make check` if it has one, else vet with the repo's `GOEXPERIMENT`, staticcheck on the changed files, and the tests. A `docker-compose.test.yml` Postgres with `migrations/` is started on a free port, migrated and torn down. On messaging-whatsapp: 96 s, all pass. A step that could not run says "did not run" and the gate is not a pass |
+| wrong vendor field names | Meta's `llms.txt` rule in AGENTS.md and a Meta-only `webfetch` allow; found facts go in the repo's `docs/external/*.md`, which the plugin adds to every request and to compaction |
+| design misses | `reviewer` subagent, read-only (edit denied, shell only for `git diff`, `status`, `show`, `log`), nine yes/no questions with file:line |
+| wrong repo | `map_flow` and `plan_ticket` use the session's repo when none is named, refuse unknown names with the list, and start with `Repository: <path>` |
+| reading volume | `gopls mcp` server; `formatter: true` |
+| vendors without llms.txt | docs-mcp-server configured, local, read-only, telemetry off, but disabled until something is indexed |

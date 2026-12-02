@@ -1,4 +1,4 @@
-"""Install MIMIR into OpenCode: its tools, four short skills, commands that force them."""
+"""Install MIMIR into OpenCode: local models only, its tools, skills, reviewer and guard plugin."""
 
 from __future__ import annotations
 
@@ -25,16 +25,47 @@ COMMANDS = {
     "live": "mimir-live",
 }
 
+MODEL_ID = "qwen3.6-35b-64k"
+MODEL = f"ollama/{MODEL_ID}"
+MODEL_ENTRY = {"name": "Qwen3.6 35B A3B 64K (local)", "limit": {"context": 65536, "output": 16384}}
 PERMISSIONS = [
     {"action": "skill", "resource": "*", "effect": "deny"},
     {"action": "skill", "resource": "mimir-*", "effect": "allow"},
     {"action": "websearch", "resource": "*", "effect": "deny"},
     {"action": "webfetch", "resource": "*", "effect": "deny"},
+    {"action": "webfetch", "resource": "https://developers.facebook.com/*", "effect": "allow"},
     {"action": "task", "resource": "general", "effect": "deny"},
     {"action": "opencode_*", "resource": "*", "effect": "deny"},
 ]
-AGENTS = {"build": {"steps": 40}, "explore": {"steps": 8}}
+REVIEWER_PERMISSIONS = [
+    {"action": "edit", "resource": "*", "effect": "deny"},
+    {"action": "shell", "resource": "*", "effect": "deny"},
+    {"action": "shell", "resource": "git diff*", "effect": "allow"},
+    {"action": "shell", "resource": "git status*", "effect": "allow"},
+    {"action": "shell", "resource": "git show*", "effect": "allow"},
+    {"action": "shell", "resource": "git log*", "effect": "allow"},
+    {"action": "webfetch", "resource": "*", "effect": "deny"},
+]
+AGENTS = {
+    "build": {"steps": 40},
+    "explore": {"steps": 8},
+    "compaction": {"model": MODEL},
+    "title": {"model": MODEL},
+    "summary": {"model": MODEL},
+}
 TOOL_OUTPUT = {"max_bytes": 20000, "max_lines": 400}
+DOCS_SERVER = {
+    "type": "local",
+    "command": ["npx", "-y", "@arabold/docs-mcp-server@3.5.0", "--read-only", "--no-telemetry"],
+    "environment": {
+        "OPENAI_API_KEY": "ollama",
+        "OPENAI_API_BASE": "http://127.0.0.1:11434/v1",
+        "DOCS_MCP_EMBEDDING_MODEL": "nomic-embed-text:latest",
+        "DOCS_MCP_TELEMETRY": "false",
+    },
+    "disabled": True,
+    "timeout": {"startup": 120000},
+}
 
 
 def body(skill: Path) -> str:
@@ -43,10 +74,31 @@ def body(skill: Path) -> str:
     return re.sub(r"\A---\n.*?\n---\n+", "", text, flags=re.S).strip()
 
 
-def merged(config: dict[str, Any], mimir: str) -> dict[str, Any]:
+def gopls_binary() -> str:
+    found = shutil.which("gopls")
+    fallback = Path.home() / "go" / "bin" / "gopls"
+    return found or (str(fallback) if fallback.exists() else "")
+
+
+def merged(config: dict[str, Any], mimir: str, gopls: str = "") -> dict[str, Any]:
     """The operator's config with MIMIR's parts added or refreshed; nothing of theirs removed."""
     out = json.loads(json.dumps(config))
+    out["model"] = MODEL
+    out["share"] = "disabled"
+    out["formatter"] = True
+    provider = out.setdefault("provider", {}).setdefault("ollama", {})
+    provider.setdefault("npm", "@ai-sdk/openai-compatible")
+    provider.setdefault("name", "Ollama (local)")
+    provider.setdefault("options", {"baseURL": "http://127.0.0.1:11434/v1"})
+    provider.setdefault("models", {})[MODEL_ID] = MODEL_ENTRY
     servers = out.setdefault("mcp", {}).setdefault("servers", {})
+    if gopls:
+        servers["gopls"] = {
+            "type": "local",
+            "command": [gopls, "mcp"],
+            "timeout": {"startup": 120000},
+        }
+    servers.setdefault("docs", DOCS_SERVER)
     servers["mimir"] = {
         "type": "local",
         "command": [mimir, "mcp", "--profile", "agent"],
@@ -63,6 +115,14 @@ def merged(config: dict[str, Any], mimir: str) -> dict[str, Any]:
     agents = out.setdefault("agents", {})
     for name, settings in AGENTS.items():
         agents.setdefault(name, {}).update(settings)
+    agents["reviewer"] = {
+        "description": "Reviews the current change against the ticket, read-only",
+        "mode": "subagent",
+        "model": MODEL,
+        "steps": 20,
+        "system": (DEPLOY / "agents" / "reviewer.md").read_text(encoding="utf-8").strip(),
+        "permissions": REVIEWER_PERMISSIONS,
+    }
     out["tool_output"] = {**out.get("tool_output", {}), **TOOL_OUTPUT}
     commands = out.setdefault("commands", {})
     for command, skill in COMMANDS.items():
@@ -90,8 +150,16 @@ def install(home: Path | None = None, mimir: str | None = None) -> list[str]:
         shutil.copy2(path, backup)
         done.append(f"backed up {backup}")
     binary = mimir or str(Path(sys.executable).with_name("mimir"))
-    path.write_text(json.dumps(merged(current, binary), indent=2) + "\n", encoding="utf-8")
+    path.write_text(
+        json.dumps(merged(current, binary, gopls_binary()), indent=2) + "\n", encoding="utf-8"
+    )
     done.append(f"updated {path}")
+    plugins = config_dir / "plugins"
+    plugins.mkdir(parents=True, exist_ok=True)
+    for plugin in sorted((DEPLOY / "plugins").glob("*.ts")):
+        text = plugin.read_text(encoding="utf-8").replace("__MIMIR__", binary)
+        (plugins / plugin.name).write_text(text, encoding="utf-8")
+        done.append(f"plugin {plugin.name}")
     for skill in sorted((DEPLOY / "skills").iterdir()):
         target = config_dir / "skills" / skill.name
         target.mkdir(parents=True, exist_ok=True)
@@ -102,4 +170,4 @@ def install(home: Path | None = None, mimir: str | None = None) -> list[str]:
     return done
 
 
-__all__ = ["AGENTS", "COMMANDS", "PERMISSIONS", "body", "install", "merged"]
+__all__ = ["AGENTS", "COMMANDS", "MODEL", "PERMISSIONS", "body", "install", "merged"]

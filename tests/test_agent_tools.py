@@ -290,8 +290,8 @@ def test_a_tool_call_is_graded_on_parse_and_choice():
     assert good.ok and not leaked.ok and leaked.leaked and not broken.ok
 
 
-def test_opencode_setup_adds_mimir_and_keeps_the_operators_settings():
-    from mimir.cli.opencode_setup import COMMANDS, DEPLOY, PERMISSIONS, body, merged
+def test_opencode_setup_adds_mimir_pins_every_model_local_and_keeps_the_operators_settings():
+    from mimir.cli.opencode_setup import COMMANDS, DEPLOY, MODEL, PERMISSIONS, body, merged
 
     mine = {
         "provider": {"litellm": {"x": 1}},
@@ -301,15 +301,31 @@ def test_opencode_setup_adds_mimir_and_keeps_the_operators_settings():
             {"action": "skill", "resource": "*", "effect": "allow"},
         ],
     }
-    out = merged(mine, "/bin/mimir")
-    assert out["provider"] == mine["provider"] and out["model"] == "litellm/GLM"
-    assert out["mcp"]["servers"]["mimir"]["command"][0] == "/bin/mimir"
+    out = merged(mine, "/bin/mimir", "/bin/gopls")
+    assert out["provider"]["litellm"] == {"x": 1} and out["model"] == MODEL
+    assert (
+        MODEL.startswith("ollama/") and MODEL.split("/")[1] in out["provider"]["ollama"]["models"]
+    )
+    assert out["share"] == "disabled" and out["formatter"] is True
+    for hidden in ("compaction", "title", "summary", "reviewer"):
+        assert out["agents"][hidden]["model"] == MODEL
+    reviewer = out["agents"]["reviewer"]
+    assert reviewer["mode"] == "subagent" and "partial unique index" in reviewer["system"]
+    assert {"action": "edit", "resource": "*", "effect": "deny"} in reviewer["permissions"]
+    servers = out["mcp"]["servers"]
+    assert servers["mimir"]["command"][0] == "/bin/mimir"
+    assert servers["gopls"]["command"] == ["/bin/gopls", "mcp"] and servers["docs"]["disabled"]
+    assert "--no-telemetry" in servers["docs"]["command"]
     assert out["permissions"][0]["action"] == "bash" and out["permissions"][1:] == PERMISSIONS
     assert (
         set(out["commands"]) == set(COMMANDS) and "$ARGUMENTS" in out["commands"]["fix"]["template"]
     )
     assert not body(DEPLOY / "skills" / "mimir-fix" / "SKILL.md").startswith("---")
-    assert merged(out, "/bin/mimir") == out
+    assert merged(out, "/bin/mimir", "/bin/gopls") == out
+    rules = [(r["action"], r["resource"]) for r in out["permissions"]]
+    assert rules.index(("webfetch", "*")) < rules.index(
+        ("webfetch", "https://developers.facebook.com/*")
+    )
     for skill in (DEPLOY / "skills").iterdir():
         assert len((skill / "SKILL.md").read_text()) < 2500
 
