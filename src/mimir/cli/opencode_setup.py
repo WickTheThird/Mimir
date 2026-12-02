@@ -119,7 +119,7 @@ def merged(config: dict[str, Any], mimir: str, gopls: str = "") -> dict[str, Any
         "description": "Reviews the current change against the ticket, read-only",
         "mode": "subagent",
         "model": MODEL,
-        "steps": 20,
+        "steps": 40,
         "system": (DEPLOY / "agents" / "reviewer.md").read_text(encoding="utf-8").strip(),
         "permissions": REVIEWER_PERMISSIONS,
     }
