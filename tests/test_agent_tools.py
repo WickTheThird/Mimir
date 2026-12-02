@@ -2,9 +2,12 @@
 
 import asyncio
 import json
+import shutil
 import subprocess
 from pathlib import Path
 from types import SimpleNamespace
+
+import pytest
 
 from mimir.explore.docs import is_official, official_hosts, read_docs, search_queries
 from mimir.knowledge.recall import markdown, recall, terms
@@ -16,6 +19,7 @@ from mimir.tools.checks import (
     changed_files,
     compose_database,
     database_env,
+    deadcode,
     go_env,
     linters,
     make_target,
@@ -373,7 +377,7 @@ def test_the_gate_reads_the_repos_go_experiments_make_target_and_test_database(t
         "test_pass",
         "app_test",
     )
-    assert db.test_command == "go test -p 1 ./..."
+    assert db.test_command == "go test -count=1 -p 1 ./..."
     env = database_env(db, 55001)
     assert env["TEST_DB_HOST"] == "127.0.0.1" and env["TEST_DB_PORT"] == "55001"
     assert env["PGPORT"] == "55001" and env["GOFLAGS"] == "-mod=vendor"
@@ -421,3 +425,27 @@ def test_mapping_binds_to_the_session_repo_and_refuses_unknown_names(tmp_path, m
     assert text.startswith("Repository: /r/messaging-whatsapp") and "the flow" in text
     assert seen == ["how does verification work\n\nRepository: messaging-whatsapp"]
     assert "known: messaging-whatsapp" in asyncio.run(map_flow_text("x", "MergePDFTool"))
+
+
+@pytest.mark.skipif(
+    not (
+        shutil.which("go")
+        and (shutil.which("deadcode") or (Path.home() / "go/bin/deadcode").exists())
+    ),
+    reason="needs go and deadcode",
+)
+def test_dead_code_fails_the_gate_only_when_the_change_adds_it(tmp_path):
+    root = tmp_path / "svc"
+    write(root / "go.mod", "module example.com/svc\n\ngo 1.22\n")
+    write(root / "main.go", "package main\n\nfunc main() { used() }\n\nfunc used() {}\n")
+    write(root / "old.go", "package main\n\nfunc oldDead() {}\n")
+    git(tmp_path, "init", "-q", str(root))
+    git(root, "add", ".")
+    git(root, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "r")
+    write(root / "new.go", "package main\n\nfunc newDead() {}\n")
+    check = deadcode(root, changed_files(root), {}, 120)
+    assert check is not None and check.passed is False
+    assert "newDead" in check.output and "oldDead" not in check.output
+    (root / "new.go").unlink()
+    write(root / "main.go", "package main\n\nfunc main() { used() }\n\nfunc used() {}\n\n")
+    assert deadcode(root, changed_files(root), {}, 120).passed is True

@@ -21,6 +21,8 @@ GOEXPERIMENT = re.compile(r"GOEXPERIMENT=([\w,]+)")
 GO_TEST = re.compile(r"^\s*(go test[^\n;&|]*)", re.M)
 HOST_KEY = re.compile(r"(^|_)HOST$")
 PORT_KEY = re.compile(r"(^|_)PORT$")
+GOLANGCI_CONFIG = Path(__file__).resolve().parents[3] / "deploy" / "go" / "golangci.yml"
+GOLANGCI_OWN = (".golangci.yml", ".golangci.yaml", ".golangci.toml", ".golangci.json")
 MIGRATE_INSTALL = (
     "go install -tags postgres github.com/golang-migrate/migrate/v4/cmd/migrate@latest"
 )
@@ -132,8 +134,13 @@ def _binary(root: Path, name: str) -> str:
     local = root / ".venv" / "bin" / name
     if local.exists():
         return str(local)
-    gobin = Path.home() / "go" / "bin" / name
-    return shutil.which(name) or (str(gobin) if gobin.exists() else "")
+    found = shutil.which(name)
+    if found:
+        return found
+    for folder in (Path.home() / "go" / "bin", Path("/opt/homebrew/bin"), Path("/usr/local/bin")):
+        if (folder / name).exists():
+            return str(folder / name)
+    return ""
 
 
 def go_env(root: Path) -> dict[str, str]:
@@ -195,9 +202,14 @@ def compose_database(root: Path) -> ComposeDatabase | None:
             name=env.get("POSTGRES_DB", env.get("POSTGRES_USER", "postgres")),
             service=name,
             runner_env=runner_env,
-            test_command=found.group(1).strip() if found else "go test ./...",
+            test_command=uncached(found.group(1).strip() if found else "go test ./..."),
         )
     return None
+
+
+def uncached(command: str) -> str:
+    """Migrations are not Go inputs, so a cached pass could hide a schema change."""
+    return command if "-count" in command else command.replace("go test", "go test -count=1", 1)
 
 
 def database_env(db: ComposeDatabase, port: int) -> dict[str, str]:
@@ -274,20 +286,68 @@ def running_database(root: Path, db: ComposeDatabase) -> Iterator[tuple[int, str
         _docker("rm", "-f", container, timeout=60)
 
 
+def _go_changed(changed: list[str]) -> list[str]:
+    return [p for p in changed if p.endswith(".go") and not p.startswith("vendor/")]
+
+
+def _own_findings(
+    name: str, command: list[str], root: Path, timeout: int, env: dict[str, str], files: list[str]
+) -> Check:
+    """A whole-package tool that fails only on findings in the given files."""
+    started = time.time()
+    try:
+        proc = subprocess.run(
+            command,
+            cwd=str(root),
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+            env={**os.environ, **env},
+        )
+    except subprocess.TimeoutExpired:
+        return Check(
+            name, " ".join(command), None, f"exceeded {timeout}s", round(time.time() - started, 1)
+        )
+    except OSError as exc:
+        return Check(name, " ".join(command), None, str(exc), 0.0)
+    output = (proc.stdout or "") + (proc.stderr or "")
+    own = [line for line in output.splitlines() if line.split(":", 1)[0] in files]
+    seconds = round(time.time() - started, 1)
+    if proc.returncode != 0 and not own and not re.search(r"^\S+\.go:\d+", output, re.M):
+        return Check(name, " ".join(command), None, _tail(output), seconds)
+    return Check(name, " ".join(command), not own, "\n".join(own)[-4000:], seconds)
+
+
 def staticcheck(root: Path, changed: list[str], env: dict[str, str], timeout: int) -> Check | None:
     """staticcheck on the changed packages, failing only on findings in the changed files."""
     binary = _binary(root, "staticcheck")
-    go = [p for p in changed if p.endswith(".go") and not p.startswith("vendor/")]
+    go = _go_changed(changed)
     if not binary or not (root / "staticcheck.conf").exists() or not go:
         return None
     packages = sorted({"./" + str(Path(p).parent) for p in go})
-    check = _run("staticcheck", [binary, *packages], root, timeout, env)
-    if check.passed is not False:
-        return check
-    own = [line for line in check.output.splitlines() if line.split(":", 1)[0] in go]
-    check.passed = not own
-    check.output = "\n".join(own)
-    return check
+    return _own_findings("staticcheck", [binary, *packages], root, timeout, env, go)
+
+
+def deadcode(root: Path, changed: list[str], env: dict[str, str], timeout: int) -> Check | None:
+    """Functions no main package or test reaches, failing only on ones in the changed files."""
+    binary = _binary(root, "deadcode")
+    go = _go_changed(changed)
+    if not binary or not go or not _has_main(root):
+        return None
+    return _own_findings("deadcode", [binary, "-test", "./..."], root, timeout, env, go)
+
+
+def _has_main(root: Path) -> bool:
+    run = subprocess.run(
+        ["go", "list", "-f", "{{.Name}}", "./..."],
+        cwd=str(root),
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=120,
+    )
+    return "main" in run.stdout.split()
 
 
 def linters(root: Path, changed: list[str]) -> list[tuple[str, list[str]]]:
@@ -304,11 +364,13 @@ def linters(root: Path, changed: list[str]) -> list[tuple[str, list[str]]]:
         found.append(("ruff", [ruff, "check", *(py or ["."])]))
     if (root / "go.mod").exists():
         found.append(("go vet", ["go", "vet", "./..."]))
-        golangci = shutil.which("golangci-lint")
-        if golangci and any(
-            (root / n).exists() for n in (".golangci.yml", ".golangci.yaml", ".golangci.toml")
-        ):
-            found.append(("golangci-lint", [golangci, "run", "--new-from-rev=HEAD"]))
+        golangci = _binary(root, "golangci-lint")
+        own = any((root / n).exists() for n in GOLANGCI_OWN)
+        if golangci and (own or GOLANGCI_CONFIG.exists()):
+            config = [] if own else ["-c", str(GOLANGCI_CONFIG)]
+            found.append(
+                ("golangci-lint", [golangci, "run", *config, "--new-from-rev=HEAD", "./..."])
+            )
     package = root / "package.json"
     if package.exists():
         try:
@@ -345,6 +407,9 @@ def run_checks(root: Path, *, tests: bool = True, timeout: int = 600) -> Checks:
     )
     if lint is not None:
         result.checks.append(lint)
+    dead = deadcode(root, result.changed, env, timeout) if (root / "go.mod").exists() else None
+    if dead is not None:
+        result.checks.append(dead)
     command = detect_test_command(root) if tests else ""
     if not command:
         return result
@@ -387,6 +452,7 @@ __all__ = [
     "changed_files",
     "compose_database",
     "database_env",
+    "deadcode",
     "go_env",
     "linters",
     "make_target",

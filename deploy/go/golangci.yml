@@ -1,0 +1,17 @@
+version: "2"
+run:
+  relative-path-mode: gitroot
+linters:
+  default: standard
+  enable:
+    - unparam
+  settings:
+    errcheck:
+      exclude-functions:
+        - (*encoding/json.Encoder).Encode
+        - (*mime/multipart.Form).RemoveAll
+  exclusions:
+    presets:
+      - std-error-handling
+    paths:
+      - vendor
