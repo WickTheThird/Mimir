@@ -17,6 +17,7 @@ from mimir.decide import Choice, decide_async
 from mimir.explore.docs import read_docs
 from mimir.explore.errors import locate
 from mimir.explore.run import runner_tools
+from mimir.knowledge import shared_memory
 from mimir.knowledge.recall import markdown as recall_markdown
 from mimir.knowledge.recall import recall
 from mimir.llm.base import GenerationOptions, LLMMessage, ModelError
@@ -47,7 +48,8 @@ INSTRUCTIONS = (
     "guess documentation URLs. For a pasted error or stack trace: locate_error. For how a feature "
     "works: map_flow. For pods, logs or anything live: cluster (read-only). To make a change "
     "in one repository: code_change first, which runs a tested fixed procedure. After editing: "
-    "check_repo with the ticket, and fix only what it reports."
+    "check_repo with the ticket, and fix only what it reports. Something a later session should "
+    "know and the code does not show: remember."
 )
 
 
@@ -66,6 +68,19 @@ def with_repo(text: str, repo: str) -> str:
 
 async def recall_impl(query: str) -> str:
     return clip(recall_markdown(query, await asyncio.to_thread(recall, query)))
+
+
+def remember_impl(
+    name: str, description: str, text: str, kind: str = "project", repo: str = ""
+) -> str:
+    root = Path(repo).expanduser() if repo else Path(os.getcwd())
+    if not name.strip() or not text.strip():
+        return "remember needs a name and the note's text."
+    path = shared_memory.remember(Path.home(), root, name, description or name, text, kind)
+    return (
+        f"Saved {path}. Its line is in the index every later session in {root.resolve()} "
+        "starts with, and mimir.recall finds it."
+    )
 
 
 async def docs_impl(question: str, url: str = "") -> str:
@@ -272,9 +287,19 @@ async def cluster_impl(
 def register(server: Any) -> Any:
     @server.tool()
     async def recall(query: str) -> str:
-        """Search what the operator already found: their Claude Code and Codex memory notes and
-        past session messages. Use first for any ticket, vendor API or error seen before."""
+        """Search what the operator already found: Claude Code, Codex and OpenCode memory notes
+        and past session messages. Use first for any ticket, vendor API or error seen before."""
         return await recall_impl(query)
+
+    @server.tool()
+    async def remember(
+        name: str, description: str, text: str, kind: str = "project", repo: str = ""
+    ) -> str:
+        """Save one thing a later session should know and could not see in the code: a table's
+        quirk, which script does what, a vendor rule, a mistake to avoid. name: a short title;
+        description: one line for the index; text: the fact, with why and file:line. Saving the
+        same name again replaces the note. kind: project, reference, feedback or user."""
+        return remember_impl(name, description, text, kind, repo)
 
     @server.tool()
     async def docs(question: str, url: str = "") -> str:
@@ -336,5 +361,6 @@ __all__ = [
     "plan_ticket_impl",
     "recall_impl",
     "register",
+    "remember_impl",
     "with_repo",
 ]

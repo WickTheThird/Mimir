@@ -176,6 +176,7 @@ def test_the_agent_profile_offers_few_tools_with_short_answers():
 
     assert asyncio.run(names()) == [
         "recall",
+        "remember",
         "docs",
         "plan_ticket",
         "map_flow",

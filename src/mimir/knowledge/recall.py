@@ -1,4 +1,5 @@
-"""What the operator already found: their agents' memory files first, then past session messages."""
+"""What the operator already found: their agents' memory files first, then past session messages
+from Claude Code, Codex and OpenCode."""
 
 from __future__ import annotations
 
@@ -14,6 +15,8 @@ from itertools import pairwise
 from pathlib import Path
 
 import zstandard
+
+from mimir.knowledge import opencode
 
 STOP = {
     "the",
@@ -186,6 +189,7 @@ def memory_files(home: Path) -> list[Path]:
     found = list(home.glob(".claude/projects/*/memory/*.md"))
     found += list(home.glob(".codex/memories/**/*.md"))
     found += list(home.glob(".mimir/knowledge/imports/**/*.md"))
+    found += list(home.glob(".mimir/memory/*/*.md"))
     return [p for p in found if p.name != "MEMORY.md"]
 
 
@@ -239,16 +243,19 @@ def digest(path: Path, cache: Path) -> Path | None:
 
 
 def digests(home: Path, cache: Path) -> dict[Path, Path]:
-    """Each session's digest, built only for sessions that are new or changed."""
+    """Each session's digest, built only for sessions that are new or changed, OpenCode's too."""
     built: dict[Path, Path] = {}
     for path in session_files(home):
         done = digest(path, cache)
         if done is not None:
             built[done] = path
+    built.update(opencode.digests(home, cache))
     return built
 
 
 def _project(path: Path, home: Path) -> str:
+    if path.parts and path.parts[0] == "opencode":
+        return opencode.label(path)
     if ".claude" in path.parts:
         name = path.relative_to(home / ".claude" / "projects").parts[0]
         return "claude " + re.sub(r"^-Users-[^-]+-", "", name).replace("-", "/")

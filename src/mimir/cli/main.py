@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
@@ -30,6 +31,8 @@ from mimir.explore.run import explore as explore_flow
 from mimir.explore.run import runner_tools
 from mimir.graph.runner import EventType, InvestigationRunner, RunEvent
 from mimir.investigate.run import investigate as investigate_code
+from mimir.knowledge import opencode as opencode_sessions
+from mimir.knowledge import shared_memory
 from mimir.knowledge import sweep as operator_sweep
 from mimir.logging import configure_logging
 from mimir.models.state import EnvironmentContext, InvestigationState
@@ -566,6 +569,79 @@ def check_command(
     result = run_checks(path.expanduser(), tests=tests)
     print(result.markdown())
     raise typer.Exit(0 if result.passed and result.complete else 1)
+
+
+@app.command("context")
+def context_command(path: Path = typer.Argument(Path("."), help="Project folder")) -> None:
+    """What an agent starting in this folder gets: both agents' memory indexes and pinned files."""
+    print(shared_memory.context(Path.home(), path.expanduser()))
+
+
+@app.command("pin")
+def pin_command(
+    file: Path = typer.Argument(..., help="File to put in every OpenCode session's context"),
+    repo: Path = typer.Option(Path("."), "--repo", help="Only for sessions in this folder"),
+    everywhere: bool = typer.Option(False, "--everywhere", help="For sessions in any folder"),
+) -> None:
+    """Pin a file so OpenCode sees it from the first request and keeps it through compaction."""
+    where = shared_memory.pin(Path.home(), file, None if everywhere else repo)
+    console.print(f"pinned {file.expanduser().resolve()} for {where}")
+
+
+@app.command("unpin")
+def unpin_command(file: Path = typer.Argument(...)) -> None:
+    """Stop pinning a file, wherever it was pinned."""
+    removed = shared_memory.unpin(Path.home(), file)
+    console.print(f"unpinned from {', '.join(removed)}" if removed else "it was not pinned")
+
+
+@app.command("pins")
+def pins_command() -> None:
+    """Every pinned file, by the folder it is pinned for."""
+    pins = shared_memory.pinned(Path.home())
+    if not pins:
+        console.print("[dim]nothing pinned[/dim]")
+    for where, files in sorted(pins.items()):
+        console.print(where)
+        for name in files:
+            console.print(f"  {name}")
+
+
+@app.command("record-session")
+def record_session_command(session_id: str = typer.Argument(...)) -> None:
+    """Record one OpenCode session into the experience store and draft a skill or bench case."""
+    record, written = opencode_sessions.record_session(Path.home(), session_id)
+    if record is None:
+        raise typer.Exit(1)
+    print(f"{record.session_id} {record.outcome} {', '.join(record.problems) or 'no problems'}")
+    for path in written:
+        print(f"draft {path}")
+
+
+@app.command("review-sessions")
+def review_sessions(
+    days: int = typer.Option(14, "--days", help="Sessions active in the last N days"),
+    session: str = typer.Option("", "--session", help="One session in full"),
+    scratch: bool = typer.Option(False, "--all", help="Include sessions run from temp folders"),
+    write: bool = typer.Option(False, "--write", help="Also save it under ~/.mimir/reviews"),
+) -> None:
+    """What went wrong across OpenCode sessions, grouped by kind, each kind with its fix."""
+    home = Path.home()
+    if session:
+        record = opencode_sessions.summarize(home, session)
+        if record is None:
+            console.print(f"no session {session}")
+            raise typer.Exit(1)
+        text = opencode_sessions.detail(record)
+    else:
+        text = opencode_sessions.review(opencode_sessions.ingest(home, days), scratch)
+    if write:
+        folder = home / ".mimir" / "reviews"
+        folder.mkdir(parents=True, exist_ok=True)
+        out = folder / f"{session or 'sessions'}-{time.strftime('%Y%m%d-%H%M')}.md"
+        out.write_text(text + "\n", encoding="utf-8")
+        console.print(f"[dim]saved {out}[/dim]")
+    print(text)
 
 
 @app.command("opencode-setup")
