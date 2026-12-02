@@ -7,8 +7,11 @@ const MIMIR = "__MIMIR__"
 const HOME = homedir()
 const PATH = [process.env.PATH ?? "", "/opt/homebrew/bin", "/usr/local/bin", "/usr/local/go/bin", join(HOME, "go", "bin")].join(":")
 const LOG = join(HOME, ".mimir", "opencode-requests.jsonl")
+const EVENTS = join(HOME, ".mimir", "opencode-events.jsonl")
 const FACTS_LIMIT = 8000
 const ROUNDS = 2
+const NUDGE_AFTER = 20
+const GATED = new Set(["build"])
 const EDIT_TOOLS = new Set(["edit", "write", "patch", "multiedit", "apply_patch"])
 
 const run = (cmd: string, args: string[], cwd: string, env: Record<string, string> = {}, timeout = 180000) =>
@@ -53,6 +56,15 @@ const fileOf = (input: unknown) => {
   return String(value.filePath ?? value.path ?? value.file ?? "")
 }
 
+const append = (file: string, entry: Record<string, unknown>) => {
+  try {
+    mkdirSync(dirname(file), { recursive: true })
+    appendFileSync(file, JSON.stringify({ time: new Date().toISOString(), ...entry }) + "\n")
+  } catch {}
+}
+
+const note = (session: string, kind: string, detail = "") => append(EVENTS, { session, kind, detail })
+
 const local = (url: string) => !url || /^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])(:\d+)?(\/|$)/.test(url)
 
 export default {
@@ -61,26 +73,39 @@ export default {
     const directory = String(ctx.location?.directory ?? process.cwd())
     const rounds = new Map<string, number>()
     const checked = new Map<string, string>()
+    const agents = new Map<string, string>()
+    const calls = new Map<string, number>()
+    const remembered = new Set<string>()
+    const nudged = new Set<string>()
+    const memory = new Map<string, string>()
+
+    const refresh = async (where: string) => {
+      const result = await run(MIMIR, ["context", where], where, { PYTHONPATH: "" }, 30000)
+      memory.set(where, result.ok ? result.out : "")
+      return memory.get(where) ?? ""
+    }
 
     await ctx.session.hook("model.request", (event: any) => {
-      try {
-        mkdirSync(dirname(LOG), { recursive: true })
-        const url = String(event.baseURL ?? "")
-        appendFileSync(
-          LOG,
-          JSON.stringify({ time: new Date().toISOString(), kind: event.kind, agent: event.agent, model: event.model, baseURL: url, local: local(url) }) + "\n",
-        )
-      } catch {}
+      const url = String(event.baseURL ?? "")
+      append(LOG, { session: event.sessionID, kind: event.kind, agent: event.agent, model: event.model, baseURL: url, local: local(url) })
     })
 
-    const pin = (event: any) => {
+    const pin = async (event: any) => {
+      if (event.sessionID && event.agent) agents.set(String(event.sessionID), String(event.agent))
       const text = facts(directory)
       if (text) event.system.push({ type: "text", text })
+      if (event.agent === "reviewer") return
+      const known = memory.has(directory) ? memory.get(directory) : await refresh(directory)
+      if (known) event.system.push({ type: "text", text: known })
     }
     await ctx.session.hook("context", pin)
     await ctx.session.hook("compaction", pin)
 
     await ctx.tool.hook("execute.after", async (event: any) => {
+      const session = String(event.sessionID ?? "")
+      calls.set(session, (calls.get(session) ?? 0) + 1)
+      if (event.agent) agents.set(session, String(event.agent))
+      if (event.tool.includes("remember") || JSON.stringify(event.input ?? {}).includes("mimir.remember(")) remembered.add(session)
       if (event.status !== "completed" || !EDIT_TOOLS.has(event.tool)) return
       const raw = fileOf(event.input)
       if (!raw.endsWith(".go")) return
@@ -89,6 +114,7 @@ export default {
       if (!root) return
       const vet = await run("go", ["vet", "./..."], root, goEnv(root), 120000)
       if (vet.ok) return
+      note(session, "vet_failed", raw)
       const content = typeof event.result.content === "string" ? event.result.content : ""
       event.result = {
         ...event.result,
@@ -97,17 +123,18 @@ export default {
     })
 
     const gate = async (sessionID: string, where: string) => {
-      if (!existsSync(join(where, "go.mod"))) return
+      if (!existsSync(join(where, "go.mod"))) return "skipped"
       const status = await run("git", ["status", "--porcelain", "--", "*.go"], where, {}, 30000)
-      if (!status.ok || !status.out) return
+      if (!status.ok || !status.out) return "skipped"
       const diff = await run("git", ["diff", "HEAD", "--", "*.go"], where, {}, 30000)
       const key = `${status.out}\n${diff.out}`
-      if (checked.get(sessionID) === key) return
+      if (checked.get(sessionID) === key) return "skipped"
       checked.set(sessionID, key)
       const result = await run(MIMIR, ["check", where], where, { PYTHONPATH: "" }, 1800000)
-      if (result.ok) return
+      note(sessionID, result.ok ? "gate_passed" : "gate_failed", result.out.split("\n")[0] ?? "")
+      if (result.ok) return "passed"
       const used = rounds.get(sessionID) ?? 0
-      if (used >= ROUNDS) return
+      if (used >= ROUNDS) return "failed"
       rounds.set(sessionID, used + 1)
       await ctx.session.synthetic({
         sessionID,
@@ -115,13 +142,35 @@ export default {
         description: "mimir check failed",
         resume: true,
       })
+      return "failed"
+    }
+
+    const nudge = async (sessionID: string) => {
+      if (nudged.has(sessionID) || remembered.has(sessionID) || (calls.get(sessionID) ?? 0) < NUDGE_AFTER) return
+      nudged.add(sessionID)
+      note(sessionID, "nudge")
+      await ctx.session.synthetic({
+        sessionID,
+        text: "Before you stop: save up to three things a later session should know and could not see in the code (a table's quirk, which script does what, a vendor rule, a mistake you made and its fix) with mimir.remember, one call each, with file:line where it applies. Skip what is already in the memory index or obvious from the code. If nothing qualifies, reply only: No notes.",
+        description: "save what this session learned",
+        resume: true,
+      })
+    }
+
+    const idle = async (sessionID: string, where: string) => {
+      if (GATED.has(agents.get(sessionID) ?? "")) {
+        const result = await gate(sessionID, where)
+        if (result !== "failed") await nudge(sessionID)
+      }
+      await run(MIMIR, ["record-session", sessionID], where, { PYTHONPATH: "" }, 60000)
+      await refresh(where)
     }
 
     void (async () => {
       for await (const event of ctx.event.subscribe() as AsyncIterable<any>) {
         if (event?.type !== "session.idle") continue
         const where = String(event.location?.directory ?? directory)
-        gate(String(event.data?.sessionID), where).catch(() => {})
+        idle(String(event.data?.sessionID), where).catch(() => {})
       }
     })().catch(() => {})
   },

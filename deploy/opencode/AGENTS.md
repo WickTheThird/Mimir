@@ -14,6 +14,12 @@ Outside APIs:
 - Other vendors: `mimir.recall`, then `mimir.docs`.
 - When you find the fields for an endpoint, write `docs/external/<vendor>-<endpoint>.md` at once: source URL, method, path, version, content type and the exact field names.
 
+Memory:
+- The system prompt lists Claude Code's notes and your own for this project, plus any pinned files. Read a note's file when its line matches the task.
+- `mimir.recall` searches every note and every past session: Claude Code, Codex and OpenCode.
+- Found something a later session needs and the code does not show (a table's quirk, which script does what, a vendor rule, a mistake and its fix)? Save it at once with `mimir.remember`, one fact per note, with file:line. The same name replaces the note.
+- `execute` is not a shell. It takes `code`: JavaScript that calls tools, such as `await tools.mimir.recall({query: "..."})`. For grep, git, go or Python use the shell tool.
+
 Before saying done: `mimir.check_repo` with the repository path, then ask the `reviewer` subagent with the ticket text. Fix only what they report; the same failure twice, stop. Commands: /verify.
 
 Keep answers short. Cite files as path:line.

@@ -199,3 +199,20 @@ From `reports/Closing local agent gaps in OpenCode.md`. `mimir opencode-setup` i
 | wrong repo | `map_flow` and `plan_ticket` use the session's repo when none is named, refuse unknown names with the list, and start with `Repository: <path>` |
 | reading volume | `gopls mcp` server; `formatter: true` |
 | vendors without llms.txt | docs-mcp-server configured, local, read-only, telemetry off, but disabled until something is indexed |
+
+## Getting better with use (2026-12-02)
+
+The model never learns. What builds up is what it reads, and what we fix after reading its sessions.
+
+| Piece | What it does |
+|---|---|
+| Recall over OpenCode | `mimir.recall` now searches OpenCode sessions from `~/.local/share/opencode/opencode.db` (user text, answers, compaction summaries) next to Claude Code and Codex sessions and every memory note |
+| Shared memory | `mimir.remember` writes one note per fact to `~/.mimir/memory/<project>/`, in Claude Code's format with its own `MEMORY.md` index. Every OpenCode request gets Claude Code's index and its own for that folder, one short line per note (`mimir context <dir>` prints it) |
+| Notes at the end | after 20 tool calls with no note saved and a passing or skipped gate, the plugin asks once per session for up to three notes |
+| Pins | `mimir pin <file> [--repo DIR \| --everywhere]`, `mimir unpin`, `mimir pins`: the file goes into every request and survives compaction |
+| Recording | on every idle the plugin runs `mimir record-session <id>`: one row per session in `~/.mimir/experience.db` (`opencode_sessions`), plus a skill draft from a verified change or a bench case draft (`~/.mimir/corpus-drafts/opencode-*.yaml`) from one that went wrong. Gate results, go vet failures and nudges go to `~/.mimir/opencode-events.jsonl`; the request log now carries the session id |
+| Review | `mimir review-sessions [--days N] [--session ID] [--all] [--write]`: the sessions in a table, then problems by kind, recurring first, each with where its fix goes (a rule, a gate check, a checklist line, a bench case) |
+
+Problem kinds: `left_machine`, `done_unverified`, `ended_failing`, `reviewer_not_ready`, `vet_failed`, `repeated_error`, `denied`, `codemode_misuse`, `long_session`, `never_checked`.
+
+On the sessions so far it found the MSG-3106 run's problems without help: claimed done with no check, nine 404s on guessed Meta URLs, nine compactions, and Python sent to the JavaScript `execute` tool in two sessions. That last one is now a line in AGENTS.md.
