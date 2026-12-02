@@ -8,9 +8,19 @@ from types import SimpleNamespace
 
 from mimir.explore.docs import is_official, official_hosts, read_docs, search_queries
 from mimir.knowledge.recall import markdown, recall, terms
-from mimir.mcp.agent import clip, with_repo
+from mimir.mcp.agent import bound_repo, clip, map_flow_text, with_repo
 from mimir.mcp.server import build_server
-from mimir.tools.checks import changed_files, linters, run_checks
+from mimir.tools.checks import (
+    Check,
+    Checks,
+    changed_files,
+    compose_database,
+    database_env,
+    go_env,
+    linters,
+    make_target,
+    run_checks,
+)
 
 
 def write(path: Path, text: str) -> Path:
@@ -302,3 +312,96 @@ def test_opencode_setup_adds_mimir_and_keeps_the_operators_settings():
     assert merged(out, "/bin/mimir") == out
     for skill in (DEPLOY / "skills").iterdir():
         assert len((skill / "SKILL.md").read_text()) < 2500
+
+
+COMPOSE = """services:
+  test-db:
+    image: library/postgres:14-alpine
+    environment:
+      POSTGRES_USER: test_user
+      POSTGRES_PASSWORD: test_pass
+      POSTGRES_DB: app_test
+  test-runner:
+    image: golang:1.25
+    depends_on:
+      test-db:
+        condition: service_healthy
+    environment:
+      GOFLAGS: "-mod=vendor"
+      GOTOOLCHAIN: "local"
+      TEST_DB_HOST: test-db
+      TEST_DB_PORT: "5432"
+      TEST_DB_USER: test_user
+    command:
+      - |
+        migrate -path migrations up
+        go test -p 1 ./...
+"""
+
+
+def test_the_gate_reads_the_repos_go_experiments_make_target_and_test_database(tmp_path):
+    write(tmp_path / "Dockerfile", "ENV CGO_ENABLED=0 \\\n    GOEXPERIMENT=jsonv2\n")
+    assert go_env(tmp_path) == {"GOEXPERIMENT": "jsonv2"}
+    write(tmp_path / "Makefile", "test:\n\tgo test ./...\n")
+    assert not make_target(tmp_path, "check")
+    write(tmp_path / "Makefile", "check: vet\n\tgo test ./...\n")
+    assert make_target(tmp_path, "check")
+    write(tmp_path / "docker-compose.test.yml", COMPOSE)
+    assert compose_database(tmp_path) is None
+    (tmp_path / "migrations").mkdir()
+    db = compose_database(tmp_path)
+    assert db is not None
+    assert (db.image, db.user, db.password, db.name) == (
+        "library/postgres:14-alpine",
+        "test_user",
+        "test_pass",
+        "app_test",
+    )
+    assert db.test_command == "go test -p 1 ./..."
+    env = database_env(db, 55001)
+    assert env["TEST_DB_HOST"] == "127.0.0.1" and env["TEST_DB_PORT"] == "55001"
+    assert env["PGPORT"] == "55001" and env["GOFLAGS"] == "-mod=vendor"
+    assert "GOTOOLCHAIN" not in env and env["TEST_DB_USER"] == "test_user"
+
+
+def test_a_check_that_did_not_run_is_never_reported_as_passing(tmp_path):
+    checks = Checks(
+        tmp_path,
+        checks=[
+            Check("go vet", "go vet ./...", True),
+            Check("database", "pg", None, "Docker is not running"),
+        ],
+    )
+    assert checks.passed and not checks.complete
+    text = checks.markdown()
+    assert (
+        "not verified" in text and "All checks pass" not in text and "Docker is not running" in text
+    )
+
+
+def test_mapping_binds_to_the_session_repo_and_refuses_unknown_names(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    assert bound_repo("") == (None, "")
+    known = SimpleNamespace(name="messaging-whatsapp", root=Path("/r/messaging-whatsapp"))
+
+    def resolve(repo):
+        if repo in ("", "messaging-whatsapp"):
+            return known
+        raise ValueError("unknown repository 'MergePDFTool'; known: messaging-whatsapp")
+
+    monkeypatch.setattr("mimir.mcp.agent._resolve_repo", resolve)
+    git(tmp_path, "init", "-q")
+    assert bound_repo("") == (known, "")
+    bound, error = bound_repo("MergePDFTool")
+    assert bound is None and "known: messaging-whatsapp" in error
+    seen = []
+
+    async def fake_map(question):
+        seen.append(question)
+        return {"report": "the flow"}
+
+    monkeypatch.setattr("mimir.mcp.agent.map_flow_impl", fake_map)
+    text = asyncio.run(map_flow_text("how does verification work"))
+    assert text.startswith("Repository: /r/messaging-whatsapp") and "the flow" in text
+    assert seen == ["how does verification work\n\nRepository: messaging-whatsapp"]
+    assert "known: messaging-whatsapp" in asyncio.run(map_flow_text("x", "MergePDFTool"))

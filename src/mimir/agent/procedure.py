@@ -266,10 +266,16 @@ def python_for(root: Path, source_root: Path | None = None) -> str:
     return sys.executable
 
 
-def run_suite(root: Path, command: str, python: str, timeout: int = 600) -> TestRun:
+def run_suite(
+    root: Path,
+    command: str,
+    python: str,
+    timeout: int = 600,
+    extra_env: dict[str, str] | None = None,
+) -> TestRun:
     started = time.time()
     cmd = re.sub(r"^python3?(?=\s)", python, command.strip())
-    env = scrubbed_env(root)
+    env = {**scrubbed_env(root), **(extra_env or {})}
     paths = [str(root)] + ([str(root / "src")] if (root / "src").is_dir() else [])
     env["PYTHONPATH"] = ":".join(paths)
     try:

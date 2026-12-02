@@ -35,6 +35,7 @@ from mimir.logging import configure_logging
 from mimir.models.state import EnvironmentContext, InvestigationState
 from mimir.monitor.agentcheck import cache_markdown, cache_turns, probe_tool_calls
 from mimir.skills import installed as installed_skills
+from mimir.tools.checks import run_checks
 from mimir.tools.repo import get_repository_directory
 
 app = typer.Typer(
@@ -554,6 +555,17 @@ def cache_report(
 ) -> None:
     """How much of each recent prompt Ollama reused from its cache, from its server log."""
     console.print(Markdown(cache_markdown(cache_turns(log, last))))
+
+
+@app.command("check")
+def check_command(
+    path: Path = typer.Argument(Path("."), help="Repository root"),
+    tests: bool = typer.Option(True, "--tests/--no-tests"),
+) -> None:
+    """The repository's gate: its make check, else vet, lint and tests with its test database."""
+    result = run_checks(path.expanduser(), tests=tests)
+    print(result.markdown())
+    raise typer.Exit(0 if result.passed and result.complete else 1)
 
 
 @app.command("opencode-setup")

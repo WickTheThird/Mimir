@@ -79,13 +79,39 @@ async def plan_ticket_impl(ticket: str, repo: str = "") -> str:
             "plan_ticket needs the ticket's text, not only its number or title: MIMIR cannot "
             "open the ticket tracker. Ask the operator to paste the ticket, then call again."
         )
-    result = await build_feature_impl(with_repo(ticket, repo), plan_only=True)
-    return clip(str(result.get("report", "")))
+    bound, error = bound_repo(repo)
+    if error:
+        return error
+    result = await build_feature_impl(
+        with_repo(ticket, bound.name if bound else ""), plan_only=True
+    )
+    return clip(repo_line(bound) + str(result.get("report", "")))
 
 
 async def map_flow_text(question: str, repo: str = "") -> str:
-    result = await map_flow_impl(with_repo(question, repo))
-    return clip(str(result.get("report", "")))
+    bound, error = bound_repo(repo)
+    if error:
+        return error
+    result = await map_flow_impl(with_repo(question, bound.name if bound else ""))
+    return clip(repo_line(bound) + str(result.get("report", "")))
+
+
+def bound_repo(repo: str) -> tuple[Any, str]:
+    """The named repository, else the one the session runs in; unknown names are refused."""
+    if not repo and not (Path(os.getcwd()) / ".git").exists():
+        return None, ""
+    try:
+        return _resolve_repo(repo), ""
+    except Exception as exc:  # noqa: BLE001
+        return None, f"No repository `{repo or os.getcwd()}`: {exc}. Pass one of those names."
+
+
+def repo_line(bound: Any) -> str:
+    return (
+        f"Repository: {bound.root}\n\n"
+        if bound is not None
+        else "Repository: chosen from the question's words\n\n"
+    )
 
 
 async def locate_error_impl(text: str) -> str:
