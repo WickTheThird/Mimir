@@ -168,7 +168,7 @@ export default {
     }
 
     const watch = async () => {
-      for (let attempt = 0; attempt < 50; attempt++) {
+      for (let attempt = 0; ; attempt++) {
         try {
           note("", "subscribed", `${directory} attempt ${attempt + 1}`)
           for await (const event of ctx.event.subscribe({ types: ["session.idle"] }) as AsyncIterable<any>) {

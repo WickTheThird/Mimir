@@ -32,7 +32,7 @@ models:
       alias: deep
       runtime: ollama
       base_url: http://127.0.0.1:11434/v1
-      model: qwen2.5:32b
+      model: qwen3.8:27b
       context_window: 32768
     embed:
       alias: embed
