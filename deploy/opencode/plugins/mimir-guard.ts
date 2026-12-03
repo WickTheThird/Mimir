@@ -13,6 +13,7 @@ const ROUNDS = 2
 const NUDGE_AFTER = 20
 const GATED = new Set(["build"])
 const EDIT_TOOLS = new Set(["edit", "write", "patch", "multiedit", "apply_patch"])
+const ENDED = new Set(["session.idle", "session.execution.succeeded", "session.execution.failed", "session.execution.interrupted"])
 
 const run = (cmd: string, args: string[], cwd: string, env: Record<string, string> = {}, timeout = 180000) =>
   new Promise<{ ok: boolean; out: string }>((done) =>
@@ -157,8 +158,8 @@ export default {
       })
     }
 
-    const idle = async (sessionID: string, where: string) => {
-      if (GATED.has(agents.get(sessionID) ?? "")) {
+    const idle = async (sessionID: string, where: string, finished: boolean) => {
+      if (finished && GATED.has(agents.get(sessionID) ?? "")) {
         const result = await gate(sessionID, where)
         if (result !== "failed") await nudge(sessionID)
       }
@@ -171,11 +172,12 @@ export default {
       for (let attempt = 0; ; attempt++) {
         try {
           note("", "subscribed", `${directory} attempt ${attempt + 1}`)
-          for await (const event of ctx.event.subscribe({ types: ["session.idle"] }) as AsyncIterable<any>) {
+          for await (const event of ctx.event.subscribe({ types: [...ENDED] }) as AsyncIterable<any>) {
             const sessionID = String(event?.data?.sessionID ?? event?.properties?.sessionID ?? "")
-            if (event?.type !== "session.idle" || !sessionID) continue
+            if (!ENDED.has(String(event?.type)) || !sessionID) continue
             const where = String(event.location?.directory ?? directory)
-            idle(sessionID, where).catch((error) => note(sessionID, "idle_failed", String(error)))
+            note(sessionID, "ended", String(event.type))
+            idle(sessionID, where, event.type !== "session.execution.interrupted").catch((error) => note(sessionID, "idle_failed", String(error)))
           }
           note("", "stream_ended", directory)
         } catch (error) {
