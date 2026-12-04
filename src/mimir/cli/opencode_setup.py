@@ -66,9 +66,12 @@ COMMANDS = {
     "live": "mimir-live",
 }
 
-MODEL_ID = "qwen3-8-27b-64k"
+MODEL_ID = "qwen3-8-27b-128k"
 MODEL = f"ollama/{MODEL_ID}"
-MODEL_ENTRY = {"name": "Qwen3.8 27B 64K (local)", "limit": {"context": 65536, "output": 16384}}
+MODEL_ENTRY = {
+    "name": "Qwen3.8 27B 128K (local)",
+    "limit": {"context": 131072, "output": 16384},
+}
 PERMISSIONS = [
     {"action": "skill", "resource": "*", "effect": "deny"},
     {"action": "skill", "resource": "mimir-*", "effect": "allow"},
