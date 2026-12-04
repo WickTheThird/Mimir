@@ -66,19 +66,33 @@ const append = (file: string, entry: Record<string, unknown>) => {
 
 const note = (session: string, kind: string, detail = "") => append(EVENTS, { session, kind, detail })
 
+const SHARED = ((globalThis as any).__mimirGuard ??= {
+  seen: new Set<string>(),
+  rounds: new Map<string, number>(),
+  checked: new Map<string, string>(),
+  agents: new Map<string, string>(),
+  owners: new Map<string, any>(),
+  places: new Map<string, string>(),
+  calls: new Map<string, number>(),
+  remembered: new Set<string>(),
+  nudged: new Set<string>(),
+  memory: new Map<string, string>(),
+})
+
+const firstSight = (key: string) => {
+  if (SHARED.seen.has(key)) return false
+  SHARED.seen.add(key)
+  if (SHARED.seen.size > 5000) SHARED.seen.delete(SHARED.seen.values().next().value)
+  return true
+}
+
 const local = (url: string) => !url || /^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])(:\d+)?(\/|$)/.test(url)
 
 export default {
   id: "mimir-guard",
   async setup(ctx: any) {
     const directory = String(ctx.location?.directory ?? process.cwd())
-    const rounds = new Map<string, number>()
-    const checked = new Map<string, string>()
-    const agents = new Map<string, string>()
-    const calls = new Map<string, number>()
-    const remembered = new Set<string>()
-    const nudged = new Set<string>()
-    const memory = new Map<string, string>()
+    const { rounds, checked, agents, owners, places, calls, remembered, nudged, memory } = SHARED
 
     const refresh = async (where: string) => {
       const result = await run(MIMIR, ["context", where], where, { PYTHONPATH: "" }, 30000)
@@ -93,6 +107,10 @@ export default {
 
     const pin = async (event: any) => {
       if (event.sessionID && event.agent) agents.set(String(event.sessionID), String(event.agent))
+      if (event.sessionID) {
+        owners.set(String(event.sessionID), ctx)
+        places.set(String(event.sessionID), directory)
+      }
       const text = facts(directory)
       if (text) event.system.push({ type: "text", text })
       if (event.agent === "reviewer") return
@@ -106,7 +124,7 @@ export default {
       const session = String(event.sessionID ?? "")
       calls.set(session, (calls.get(session) ?? 0) + 1)
       if (event.agent) agents.set(session, String(event.agent))
-      if (event.tool.includes("remember") || JSON.stringify(event.input ?? {}).includes("mimir.remember(")) remembered.add(session)
+      if (event.tool.includes("remember")) remembered.add(session)
       if (event.status !== "completed" || !EDIT_TOOLS.has(event.tool)) return
       const raw = fileOf(event.input)
       if (!raw.endsWith(".go")) return
@@ -137,9 +155,9 @@ export default {
       const used = rounds.get(sessionID) ?? 0
       if (used >= ROUNDS) return "failed"
       rounds.set(sessionID, used + 1)
-      await ctx.session.synthetic({
+      await (owners.get(sessionID) ?? ctx).session.synthetic({
         sessionID,
-        text: `The repository gate (mimir.check_repo) fails on the current changes (round ${used + 1} of ${ROUNDS}). Fix only what it reports, then run it again. Do not say done until it passes; if the same failure comes back, stop and report it.\n\n${result.out.slice(-6000)}`,
+        text: `The repository gate (mimir_check_repo) fails on the current changes (round ${used + 1} of ${ROUNDS}). Fix only what it reports, then run it again. Do not say done until it passes; if the same failure comes back, stop and report it.\n\n${result.out.slice(-6000)}`,
         description: "mimir check failed",
         resume: true,
       })
@@ -150,9 +168,9 @@ export default {
       if (nudged.has(sessionID) || remembered.has(sessionID) || (calls.get(sessionID) ?? 0) < NUDGE_AFTER) return
       nudged.add(sessionID)
       note(sessionID, "nudge")
-      await ctx.session.synthetic({
+      await (owners.get(sessionID) ?? ctx).session.synthetic({
         sessionID,
-        text: "Before you stop: save up to three things a later session should know and could not see in the code (a table's quirk, which script does what, a vendor rule, a mistake you made and its fix) with mimir.remember, one call each, with file:line where it applies. Skip what is already in the memory index or obvious from the code. If nothing qualifies, reply only: No notes.",
+        text: "Before you stop: save up to three things a later session should know and could not see in the code (a table's quirk, which script does what, a vendor rule, a mistake you made and its fix) with mimir_remember, one call each, with file:line where it applies. Skip what is already in the memory index or obvious from the code. If nothing qualifies, reply only: No notes.",
         description: "save what this session learned",
         resume: true,
       })
@@ -175,8 +193,9 @@ export default {
           for await (const event of ctx.event.subscribe({ types: [...ENDED] }) as AsyncIterable<any>) {
             const sessionID = String(event?.data?.sessionID ?? event?.properties?.sessionID ?? "")
             if (!ENDED.has(String(event?.type)) || !sessionID) continue
-            const where = String(event.location?.directory ?? directory)
-            note(sessionID, "ended", String(event.type))
+            if (!firstSight(String(event.id ?? `${sessionID}:${event.type}:${event.created ?? ""}`))) continue
+            const where = String(places.get(sessionID) ?? event.location?.directory ?? directory)
+            note(sessionID, "ended", `${event.type} in ${where}`)
             idle(sessionID, where, event.type !== "session.execution.interrupted").catch((error) => note(sessionID, "idle_failed", String(error)))
           }
           note("", "stream_ended", directory)

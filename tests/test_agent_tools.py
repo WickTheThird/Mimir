@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import re
 import shutil
 import subprocess
 from pathlib import Path
@@ -331,8 +332,46 @@ def test_opencode_setup_adds_mimir_pins_every_model_local_and_keeps_the_operator
     assert rules.index(("webfetch", "*")) < rules.index(
         ("webfetch", "https://developers.facebook.com/*")
     )
-    for skill in (DEPLOY / "skills").iterdir():
-        assert len((skill / "SKILL.md").read_text()) < 2500
+    for skill in COMMANDS.values():
+        assert len((DEPLOY / "skills" / skill / "SKILL.md").read_text()) < 2500
+
+
+def test_opencode_skills_have_matching_names_and_short_descriptions():
+    from mimir.cli.opencode_setup import SKILL_DIRS
+
+    names = [path.name for path in SKILL_DIRS]
+    assert "go-service-change" in names and "verification-before-completion" in names
+    assert len(names) == len(set(names))
+    for path in SKILL_DIRS:
+        head = re.match(r"\A---\n(.*?)\n---\n", (path / "SKILL.md").read_text(), re.S)
+        assert head, path
+        lines = head.group(1).splitlines()
+        fields = dict(line.split(":", 1) for line in lines if re.match(r"^[a-z-]+:", line))
+        assert fields["name"].strip() == path.name
+        assert 0 < len(fields["description"].strip().strip('"').strip(">").strip()) <= 1024
+        if path.parent.name == "vendor-skills":
+            assert (path / "LICENSE").exists() and (path / "SOURCE").read_text().startswith(
+                "https://"
+            )
+
+
+def test_opencode_install_copies_whole_skills_and_allows_each(tmp_path):
+    from mimir.cli.opencode_setup import SKILL_DIRS, install
+
+    install(tmp_path, "/bin/mimir")
+    config = json.loads((tmp_path / ".config" / "opencode" / "opencode.json").read_text())
+    rules = {(r["action"], r["resource"], r["effect"]) for r in config["permissions"]}
+    skills = tmp_path / ".config" / "opencode" / "skills"
+    for path in SKILL_DIRS:
+        assert ("skill", path.name, "allow") in rules
+        copied = {p.relative_to(skills / path.name) for p in (skills / path.name).rglob("*")}
+        assert copied == {p.relative_to(path) for p in path.rglob("*")}
+    assert ("execute", "*", "deny") in rules and ("shell", "kubectl *delete*", "deny") in rules
+    assert ("webfetch", "https://www.rabbitmq.com/*", "allow") in rules
+    plugin = (tmp_path / ".config" / "opencode" / "plugins" / "mimir-guard.ts").read_text()
+    assert "__MIMIR__" not in plugin and "/bin/mimir" in plugin
+    install(tmp_path, "/bin/mimir")
+    assert len(list(skills.iterdir())) == len(SKILL_DIRS)
 
 
 COMPOSE = """services:

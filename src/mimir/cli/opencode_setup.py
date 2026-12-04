@@ -11,6 +11,47 @@ from pathlib import Path
 from typing import Any
 
 DEPLOY = Path(__file__).resolve().parents[3] / "deploy" / "opencode"
+SKILL_DIRS = sorted(
+    path
+    for folder in (DEPLOY / "skills", DEPLOY / "vendor-skills")
+    if folder.exists()
+    for path in folder.iterdir()
+    if (path / "SKILL.md").exists()
+)
+DOCS = [
+    "https://developers.facebook.com/*",
+    "https://www.rabbitmq.com/*",
+    "https://www.postgresql.org/docs/*",
+    "https://pkg.go.dev/*",
+    "https://go.dev/*",
+    "https://kubernetes.io/docs/*",
+]
+CLUSTER_CHANGES = [
+    *(
+        f"kubectl *{verb}*"
+        for verb in (
+            "delete",
+            "apply",
+            "create",
+            "edit",
+            "patch",
+            "replace",
+            "scale",
+            "annotate",
+            "rollout restart",
+            "rollout undo",
+            "exec",
+            "port-forward",
+            "drain",
+            "cordon",
+            "taint",
+        )
+    ),
+    "kubectl *label *",
+    "kubectl *set *",
+    "kubectl *cp *",
+    *(f"helm *{verb}*" for verb in ("install", "upgrade", "rollback", "uninstall", "delete")),
+]
 
 DESCRIPTIONS = {
     "mimir-ticket": "Turn a pasted ticket into what to do, with open questions",
@@ -31,11 +72,17 @@ MODEL_ENTRY = {"name": "Qwen3.8 27B 64K (local)", "limit": {"context": 65536, "o
 PERMISSIONS = [
     {"action": "skill", "resource": "*", "effect": "deny"},
     {"action": "skill", "resource": "mimir-*", "effect": "allow"},
+    *({"action": "skill", "resource": path.name, "effect": "allow"} for path in SKILL_DIRS),
     {"action": "websearch", "resource": "*", "effect": "deny"},
     {"action": "webfetch", "resource": "*", "effect": "deny"},
-    {"action": "webfetch", "resource": "https://developers.facebook.com/*", "effect": "allow"},
+    *({"action": "webfetch", "resource": url, "effect": "allow"} for url in DOCS),
+    *({"action": "shell", "resource": command, "effect": "deny"} for command in CLUSTER_CHANGES),
     {"action": "task", "resource": "general", "effect": "deny"},
     {"action": "opencode_*", "resource": "*", "effect": "deny"},
+    {"action": "execute", "resource": "*", "effect": "deny"},
+    {"action": "automation_*", "resource": "*", "effect": "deny"},
+    {"action": "generate_*", "resource": "*", "effect": "deny"},
+    {"action": "opencode_worktree_*", "resource": "*", "effect": "deny"},
 ]
 REVIEWER_PERMISSIONS = [
     {"action": "edit", "resource": "*", "effect": "deny"},
@@ -160,10 +207,11 @@ def install(home: Path | None = None, mimir: str | None = None) -> list[str]:
         text = plugin.read_text(encoding="utf-8").replace("__MIMIR__", binary)
         (plugins / plugin.name).write_text(text, encoding="utf-8")
         done.append(f"plugin {plugin.name}")
-    for skill in sorted((DEPLOY / "skills").iterdir()):
+    for skill in SKILL_DIRS:
         target = config_dir / "skills" / skill.name
-        target.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(skill / "SKILL.md", target / "SKILL.md")
+        if target.exists():
+            shutil.rmtree(target)
+        shutil.copytree(skill, target)
         done.append(f"skill {skill.name}")
     shutil.copy2(DEPLOY / "AGENTS.md", config_dir / "AGENTS.md")
     done.append(f"updated {config_dir / 'AGENTS.md'}")
