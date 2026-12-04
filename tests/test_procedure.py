@@ -33,7 +33,7 @@ from mimir.agent.procedure import (
     written_as_code,
 )
 from mimir.decide import Verdict
-from mimir.eval.tasks import HELDOUT, build_project, grade, load_tasks
+from mimir.eval.tasks import HELDOUT, HELDOUT2, build_project, grade, load_tasks
 from mimir.llm.base import ChatResponse
 from mimir.tools.code import scrubbed_env
 
@@ -424,6 +424,43 @@ async def test_a_probe_that_fails_means_a_change_is_needed_and_a_broken_one_mean
     assert await probe_test(ProbeRouter(asserting), root, "t", located, PYTHON) is False
 
 
+class SequenceRouter:
+    def __init__(self, tests):
+        self.tests = list(tests)
+        self.prompts = []
+
+    async def chat(self, messages, options=None, **kwargs):
+        self.prompts.append(messages[-1].content)
+        return ChatResponse(content=json.dumps({"test": self.tests.pop(0)}))
+
+
+async def test_a_probe_that_crashes_on_bad_values_gets_one_retry_with_the_crash(tmp_path):
+    task = {t.id: t for t in load_tasks(HELDOUT2)}["h2-feature-alerts-sorted"]
+    root = build_project(task, tmp_path)
+    located = locate(root, task.instruction, run_suite(root, task.test_command, PYTHON))
+    probe = (
+        "from stock.alerts import alert_lines\nfrom stock.items import Item\n"
+        "from stock.warehouse import Warehouse\n\n\ndef test_task():\n"
+        "    warehouse = Warehouse()\n"
+        "    warehouse.add(Item('{a}', 'Widget', 4, 5))\n"
+        "    warehouse.add(Item('{b}', 'Bolt', 1, 10))\n"
+        "    assert [line.split()[1] for line in alert_lines(warehouse)] == ['{b}', '{a}']\n"
+    )
+    crashing = probe.format(a="A", b="B")
+    valid = probe.format(a="ABC-1234", b="XYZ-0001")
+    router = SequenceRouter([crashing, valid])
+    assert await probe_test(router, root, task.instruction, located, PYTHON) is False
+    assert len(router.prompts) == 2 and "not a SKU" in router.prompts[1]
+    assert "--- stock/sku.py" in router.prompts[1] and "_SKU" in router.prompts[1]
+    wrong_constructor = valid.replace("Warehouse()", "Warehouse(items=[])")
+    imports = SequenceRouter([wrong_constructor, valid])
+    assert await probe_test(imports, root, task.instruction, located, PYTHON) is False
+    assert "--- stock/warehouse.py" in imports.prompts[1]
+    stubborn = SequenceRouter([crashing, crashing])
+    assert await probe_test(stubborn, root, task.instruction, located, PYTHON) is None
+    assert len(stubborn.prompts) == 2
+
+
 HELD = {t.id: t for t in load_tasks(HELDOUT)}
 
 
@@ -497,6 +534,32 @@ async def test_a_failing_probe_vetoes_an_already_done_verdict(tmp_path):
         task.instruction,
         test_command=task.test_command,
         decider=SaysDone(),
+        max_rounds=1,
+    )
+    assert report.outcome != "already_done"
+
+
+async def test_a_probe_that_disagrees_with_every_edit_attempt_is_written_once_more(tmp_path):
+    task = TASKS["fix-vat-already-right"]
+    probe = (
+        "from invoicing.tax import vat_for\n\n\ndef test_task():\n"
+        "    assert vat_for(101, 20) == {}\n"
+    )
+    router = ScriptedRouter()
+    router.queues["test"] = [{"test": probe.format(21)}, {"test": probe.format(20)}]
+    report = await run_procedure(
+        router, project(task.id, tmp_path), task.instruction, test_command=task.test_command
+    )
+    assert report.outcome == "already_done"
+    reprobe = [prompt for key, prompt in router.prompts if key == "test"][-1]
+    assert "found nothing to change" in reprobe
+    stubborn = ScriptedRouter()
+    stubborn.queues["test"] = [{"test": probe.format(21)}, {"test": probe.format(21)}]
+    report = await run_procedure(
+        stubborn,
+        project(task.id, tmp_path / "again"),
+        task.instruction,
+        test_command=task.test_command,
         max_rounds=1,
     )
     assert report.outcome != "already_done"

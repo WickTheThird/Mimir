@@ -1632,46 +1632,106 @@ JSON: {"test": "<the complete test module>"}."""
 
 
 async def probe_test(
-    router: Any, root: Path, instruction: str, located: Located, python: str
+    router: Any, root: Path, instruction: str, located: Located, python: str, doubt: str = ""
 ) -> bool | None:
     """Whether a test written for the task passes on the untouched code, None if unknown."""
     prompt = f"Task:\n{instruction}\n\nCode:\n" + "\n".join(
         _show(root, p) for p in located.editable
     )
-    try:
-        replies = await _ask(router, PROBE_SYSTEM, prompt, PROBE_SCHEMA, "test", 0.0)
-    except (ModelError, ValueError):
-        return None
-    source = replies[0] if replies else ""
-    source = source if isinstance(source, str) else ""
+    crashed, used = "", []
+    for _ in range(PROBE_ATTEMPTS):
+        try:
+            note = doubt + _crash_note(crashed, root, located.editable, used)
+            replies = await _ask(router, PROBE_SYSTEM, prompt + note, PROBE_SCHEMA, "test", 0.0)
+        except (ModelError, ValueError):
+            return None
+        source = replies[0] if replies else ""
+        source = source if isinstance(source, str) else ""
+        try:
+            tree = ast.parse(source)
+        except SyntaxError:
+            return None
+        tests = [
+            n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name.startswith("test")
+        ]
+        given = _given_values(instruction)
+        if given and not any(value in source for value in given):
+            return None
+        defined = {name for p in located.editable for name, _, _ in symbols_of(root, p)}
+        used = {
+            getattr(n, "id", None) or getattr(n, "attr", None)
+            for n in ast.walk(tree)
+            if isinstance(n, ast.Name | ast.Attribute)
+        } | {a.name for n in ast.walk(tree) if isinstance(n, ast.ImportFrom) for a in n.names}
+        if not tests or not used & defined:
+            return None
+        folder = home_for(root) / "probe"
+        folder.mkdir(parents=True, exist_ok=True)
+        target = folder / "test_probe.py"
+        target.write_text(source, encoding="utf-8")
+        run = await asyncio.to_thread(
+            run_suite, root, f"python -m pytest -q -p no:cacheprovider {target}", python
+        )
+        if run.passed:
+            return True
+        if run.failing and ("AssertionError" in run.output or "DID NOT RAISE" in run.output):
+            return False
+        crashed, used = run.output, _python_imports(root, source)
+    return None
+
+
+PROBE_ATTEMPTS = 2
+DOUBT = (
+    "\n\nAn earlier test for this task failed, yet every attempt to change the code found "
+    "nothing to change. Work out each expected value step by step from the task's rule "
+    "before you write it, and assert only what the task states."
+)
+
+
+def _crash_note(output: str, root: Path, shown: list[str], used: list[str] | None = None) -> str:
+    """What a probe's last attempt hit and the code it hit, so the next one builds valid values."""
+    if not output:
+        return ""
+    named = [p for p in used or [] if p not in shown]
+    named += [p for p in _traceback_files(root, output, shown) if p not in named]
+    return (
+        "\n\nYour previous test crashed before reaching its assertion. Fix the test, "
+        "not the code: build values the code accepts.\n"
+        + output[-2000:]
+        + "".join("\n" + _show(root, path) for path in named)
+    )
+
+
+def _traceback_files(root: Path, output: str, shown: list[str]) -> list[str]:
+    """Project files a crash passed through that the probe was not shown, nearest first."""
+    found: list[str] = []
+    for match in TRACEBACK_FILE.finditer(output):
+        path = match.group(1).removeprefix("./")
+        if path in shown or path in found or path.startswith("../"):
+            continue
+        if (root / path).is_file() and not is_test(path):
+            found.append(path)
+    return found[-3:]
+
+
+def _python_imports(root: Path, source: str) -> list[str]:
+    """The project files a Python probe imports from."""
     try:
         tree = ast.parse(source)
     except SyntaxError:
-        return None
-    tests = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name.startswith("test")]
-    given = _given_values(instruction)
-    if given and not any(value in source for value in given):
-        return None
-    defined = {name for p in located.editable for name, _, _ in symbols_of(root, p)}
-    used = {
-        getattr(n, "id", None) or getattr(n, "attr", None)
-        for n in ast.walk(tree)
-        if isinstance(n, ast.Name | ast.Attribute)
-    } | {a.name for n in ast.walk(tree) if isinstance(n, ast.ImportFrom) for a in n.names}
-    if not tests or not used & defined:
-        return None
-    folder = home_for(root) / "probe"
-    folder.mkdir(parents=True, exist_ok=True)
-    target = folder / "test_probe.py"
-    target.write_text(source, encoding="utf-8")
-    run = await asyncio.to_thread(
-        run_suite, root, f"python -m pytest -q -p no:cacheprovider {target}", python
-    )
-    if run.passed:
-        return True
-    if run.failing and ("AssertionError" in run.output or "DID NOT RAISE" in run.output):
-        return False
-    return None
+        return []
+    found: list[str] = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.ImportFrom) or not node.module or node.level:
+            continue
+        base = node.module.replace(".", "/")
+        for path in (f"{base}.py", f"{base}/__init__.py"):
+            if (root / path).is_file() and path not in found:
+                found.append(path)
+    return found
+
+
+TRACEBACK_FILE = re.compile(r"([\w./-]+\.(?:py|go|ts|tsx|js|mjs)):\d+")
 
 
 GO_PROBE_SYSTEM = """You write one Go test that passes only when the task is done.
@@ -1692,7 +1752,7 @@ def _given_values(instruction: str) -> list[str]:
 
 
 async def probe_go(
-    router: Any, root: Path, instruction: str, located: Located, python: str
+    router: Any, root: Path, instruction: str, located: Located, python: str, doubt: str = ""
 ) -> bool | None:
     """The same probe for Go: a temporary test in the package, run once and removed."""
     home = next((p for p in located.editable if p.endswith(".go")), None)
@@ -1705,33 +1765,37 @@ async def probe_go(
     prompt = f"Task:\n{instruction}\n\nPackage {package.group(1)}, file {home}:\n" + "\n".join(
         _show(root, p) for p in located.editable if p.endswith(".go")
     )
-    try:
-        replies = await _ask(router, GO_PROBE_SYSTEM, prompt, PROBE_SCHEMA, "test", 0.0)
-    except (ModelError, ValueError):
-        return None
-    source = replies[0] if replies and isinstance(replies[0], str) else ""
-    if "func TestMimirProbe(" not in source or syntax_problems(source, "go"):
-        return None
-    given = _given_values(instruction)
-    if given and not any(value in source for value in given):
-        return None
-    defined = {d.name.split(".")[-1] for d in syntax_definitions(text, "go")}
-    if not any(re.search(rf"\b{re.escape(name)}\b", source) for name in defined):
-        return None
-    folder = (root / home).parent
-    target = folder / "mimir_probe_test.go"
-    target.write_text(source, encoding="utf-8")
-    try:
-        relative = folder.relative_to(root).as_posix() or "."
-        run = await asyncio.to_thread(
-            run_suite, root, f"go test ./{relative} -run TestMimirProbe -count=1", python
-        )
-    finally:
-        target.unlink(missing_ok=True)
-    if run.passed:
-        return True
-    if "TestMimirProbe" in run.failing and not BUILD_FAILED.search(run.output):
-        return False
+    crashed = ""
+    for _ in range(PROBE_ATTEMPTS):
+        try:
+            note = doubt + _crash_note(crashed, root, located.editable)
+            replies = await _ask(router, GO_PROBE_SYSTEM, prompt + note, PROBE_SCHEMA, "test", 0.0)
+        except (ModelError, ValueError):
+            return None
+        source = replies[0] if replies and isinstance(replies[0], str) else ""
+        if "func TestMimirProbe(" not in source or syntax_problems(source, "go"):
+            return None
+        given = _given_values(instruction)
+        if given and not any(value in source for value in given):
+            return None
+        defined = {d.name.split(".")[-1] for d in syntax_definitions(text, "go")}
+        if not any(re.search(rf"\b{re.escape(name)}\b", source) for name in defined):
+            return None
+        folder = (root / home).parent
+        target = folder / "mimir_probe_test.go"
+        target.write_text(source, encoding="utf-8")
+        try:
+            relative = folder.relative_to(root).as_posix() or "."
+            run = await asyncio.to_thread(
+                run_suite, root, f"go test ./{relative} -run TestMimirProbe -count=1", python
+            )
+        finally:
+            target.unlink(missing_ok=True)
+        if run.passed:
+            return True
+        if "TestMimirProbe" in run.failing and not BUILD_FAILED.search(run.output):
+            return False
+        crashed = run.output
     return None
 
 
@@ -1744,7 +1808,7 @@ using the values the task gives. Reply with JSON: {"test": "<the complete file>"
 
 
 async def probe_ts(
-    router: Any, root: Path, instruction: str, located: Located, python: str
+    router: Any, root: Path, instruction: str, located: Located, python: str, doubt: str = ""
 ) -> bool | None:
     """The probe for TypeScript and JavaScript: a temporary test, run once, then removed."""
     files = [p for p in located.editable if language_of(p) in JS_LANGUAGES]
@@ -1761,35 +1825,42 @@ async def probe_ts(
         f"Task:\n{instruction}\n\nThe test goes at {target.relative_to(root)}.\n\n"
         f"Existing test:\n{example}\n\nCode:\n" + "\n".join(_show(root, p) for p in files)
     )
-    try:
-        replies = await _ask(router, TS_PROBE_SYSTEM, prompt, PROBE_SCHEMA, "test", 0.0)
-    except (ModelError, ValueError):
-        return None
-    source = replies[0] if replies and isinstance(replies[0], str) else ""
     language = "typescript" if suffix == ".test.ts" else "javascript"
-    if "node:test" not in source or syntax_problems(source, language):
-        return None
-    given = _given_values(instruction)
-    if given and not any(value in source for value in given):
-        return None
     defined = {
         d.name.split(".")[-1]
         for p in files
         for d in syntax_definitions((root / p).read_text(encoding="utf-8"), language_of(p) or "")
     }
-    if not any(re.search(rf"\b{re.escape(n)}\b", source) for n in defined):
-        return None
-    target.write_text(source, encoding="utf-8")
-    try:
-        run = await asyncio.to_thread(
-            run_suite, root, f"node --test --test-reporter=tap {target.relative_to(root)}", python
-        )
-    finally:
-        target.unlink(missing_ok=True)
-    if run.passed:
-        return True
-    if run.failing and ("AssertionError" in run.output or "ERR_ASSERTION" in run.output):
-        return False
+    crashed = ""
+    for _ in range(PROBE_ATTEMPTS):
+        try:
+            note = doubt + _crash_note(crashed, root, located.editable)
+            replies = await _ask(router, TS_PROBE_SYSTEM, prompt + note, PROBE_SCHEMA, "test", 0.0)
+        except (ModelError, ValueError):
+            return None
+        source = replies[0] if replies and isinstance(replies[0], str) else ""
+        if "node:test" not in source or syntax_problems(source, language):
+            return None
+        given = _given_values(instruction)
+        if given and not any(value in source for value in given):
+            return None
+        if not any(re.search(rf"\b{re.escape(n)}\b", source) for n in defined):
+            return None
+        target.write_text(source, encoding="utf-8")
+        try:
+            run = await asyncio.to_thread(
+                run_suite,
+                root,
+                f"node --test --test-reporter=tap {target.relative_to(root)}",
+                python,
+            )
+        finally:
+            target.unlink(missing_ok=True)
+        if run.passed:
+            return True
+        if run.failing and ("AssertionError" in run.output or "ERR_ASSERTION" in run.output):
+            return False
+        crashed = run.output
     return None
 
 
@@ -1947,15 +2018,17 @@ async def run_procedure(
         )
 
     probe = None
+    prober = None
+    if not located.new_names and "pytest" in command:
+        prober = probe_test
+    elif not located.new_names and command.startswith("go test"):
+        prober = probe_go
+    elif not located.new_names and command.startswith(("npm", "node", "npx", "yarn", "pnpm")):
+        prober = probe_ts
     if not baseline.failing and report.method == "edit":
         started = time.time()
-        probe = None
-        if not located.new_names and "pytest" in command:
-            probe = await probe_test(router, root, instruction, located, python)
-        elif not located.new_names and command.startswith("go test"):
-            probe = await probe_go(router, root, instruction, located, python)
-        elif not located.new_names and command.startswith(("npm", "node", "npx", "yarn", "pnpm")):
-            probe = await probe_ts(router, root, instruction, located, python)
+        if prober is not None:
+            probe = await prober(router, root, instruction, located, python)
         done = probe is True or (
             probe is None and await _already_done(decider, instruction, root, located)
         )
@@ -2074,13 +2147,18 @@ async def run_procedure(
             )
             set_state(root, current)
         if not tried:
-            if (
+            unanimous = (
                 round_number == 1
                 and no_change == len(SAMPLES)
                 and baseline.passed
                 and not located.new_names
-                and probe is not False
-            ):
+            )
+            if unanimous and probe is False and prober is not None:
+                started = time.time()
+                again = await prober(router, root, instruction, located, python, DOUBT)
+                report.stage("reprobe", started, probe=again)
+                probe = True if again is True else probe
+            if unanimous and probe is not False:
                 return _finish(
                     report,
                     root,
