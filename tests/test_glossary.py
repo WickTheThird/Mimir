@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
+
 import pytest
 
 from mimir.knowledge.glossary import Glossary, terms_of
+from test_agent import _agent, _drain
 
 
 @pytest.fixture
@@ -88,9 +91,6 @@ class TestHint:
 class TestLoopIntegration:
     def test_the_hint_goes_in_the_system_message_and_does_not_grow(self, tmp_path):
         """The user turn is not a stable place for anything but the request."""
-        import asyncio
-
-        from tests.test_agent import _agent, _drain
 
         glossary = Glossary(tmp_path / "g.db")
         _seed(glossary, ["messaging-whatsapp"])
@@ -109,10 +109,6 @@ class TestLoopIntegration:
         )
 
     def test_a_broken_glossary_never_fails_a_turn(self, tmp_path):
-        import asyncio
-
-        from tests.test_agent import _agent, _drain
-
         class Broken:
             def hint(self, text):
                 raise RuntimeError("no")
